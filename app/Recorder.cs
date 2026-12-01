@@ -1,12 +1,12 @@
 using System.Diagnostics;
 using System.IO;
 using System.IO.MemoryMappedFiles;
-
+using System.Runtime.InteropServices;
 namespace RSPAudioRecorder;
 
 /// <summary>
 /// Drives pedro-audio-recorder-core.exe (capture + mix) and live_transcriber.py
-/// (faster-whisper) through named events and a shared level buffer.
+/// (selected speech engine) through named events and a shared level buffer.
 /// </summary>
 internal sealed class Recorder
 {
@@ -18,6 +18,8 @@ internal sealed class Recorder
     public bool TranscriberRunning { get; private set; }
 
     private Process? _core;
+    private Process? _windowsCaptionWorker;
+    private string? _temporaryCaptionSources;
     private EventWaitHandle? _stop, _pause;
     private MemoryMappedFile? _levelsMap;
     private MemoryMappedViewAccessor? _levels;
@@ -44,8 +46,8 @@ internal sealed class Recorder
     public float Level { get { var (pc, mic) = Levels; return Math.Max(pc, mic); } }
 
     /// <summary>Starts a recording. Returns an error message, or null.</summary>
-    /// <param name="whisper">Run the Whisper worker (otherwise the app transcribes with Live Captions).</param>
-    public string? Start(string fileName, bool recordMic, bool whisper)
+    /// <param name="saveAudio">Keep the mixed recording as &lt;name&gt;.wav (otherwise transcript only).</param>
+    public string? Start(string fileName, bool saveAudio)
     {
         if (_core != null) return null;
         var folder = AppSettings.OutputFolder;
@@ -54,6 +56,7 @@ internal sealed class Recorder
             ? $"audio-{DateTime.Now:yyyyMMdd-HHmmss}.wav" : fileName.Trim();
         string output = name.IndexOfAny(new[] { '\\', '/' }) >= 0 ? name : Path.Combine(folder, name);
         if (!Path.HasExtension(output)) output += ".wav";
+        output = NextRecordingPath(Path.GetFullPath(output));
 
         string stopName = $@"Local\RSPAudioStop_{Id}", pauseName = $@"Local\RSPAudioPause_{Id}";
         try
@@ -75,7 +78,8 @@ internal sealed class Recorder
 
         var core = Path.Combine(Dir, "pedro-audio-recorder-core.exe");
         var args = $"\"{output}\" --stop-event \"{stopName}\" --pause-event \"{pauseName}\" --control-id \"{Id}\"" +
-                   (recordMic ? "" : " --no-mic") + (whisper ? "" : " --no-sources");
+                   (AppSettings.MicDeviceId.Length > 0 ? $" --mic-id \"{AppSettings.MicDeviceId}\"" : "") +
+                   (saveAudio ? "" : " --no-wav");
         try
         {
             var psi = new ProcessStartInfo(core, args) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true };
@@ -91,7 +95,7 @@ internal sealed class Recorder
                     try { lock (CoreLogLock) File.AppendAllText(log, $"{DateTime.Now:HH:mm:ss} {e.Data}{Environment.NewLine}"); } catch (IOException) { }
                 };
                 _core.BeginErrorReadLine();
-                MainWindow.Log($"recording started: {output} (mic={recordMic}, whisper={whisper}) core pid={_core.Id}");
+                MainWindow.Log($"recording started: {output} (audio={saveAudio}) core pid={_core.Id}");
             }
         }
         catch (Exception ex)
@@ -103,9 +107,26 @@ internal sealed class Recorder
         Output = output;
         State = RecState.Recording;
         _clock.Restart();
-        TranscriberRunning = whisper && StartTranscriber(output, stopName);
+        _windowsCaptionWorker = StartTranscriber(output, stopName, pauseName);
+        TranscriberRunning = _windowsCaptionWorker != null;
+        _temporaryCaptionSources = Path.ChangeExtension(output, ".sources.wav");
         return null;
     }
+
+    private static string NextRecordingPath(string requested)
+    {
+        var stem = Path.ChangeExtension(requested, null)!;
+        var extension = Path.GetExtension(requested);
+        var candidate = requested;
+        for (int suffix = 2; HasRecordingFiles(candidate); suffix++)
+            candidate = $"{stem} ({suffix}){extension}";
+        return candidate;
+    }
+
+    private static bool HasRecordingFiles(string path) =>
+        File.Exists(path) || File.Exists(Path.ChangeExtension(path, ".transcript.jsonl")) ||
+        File.Exists(Path.ChangeExtension(path, ".sources.wav")) || File.Exists(Path.ChangeExtension(path, ".speakers.json")) ||
+        File.Exists(Path.ChangeExtension(path, ".live.json")) || File.Exists(Path.ChangeExtension(path, ".live.json.tmp"));
 
     public void TogglePause()
     {
@@ -130,11 +151,14 @@ internal sealed class Recorder
         if (_core == null) return null;
         _stop!.Set();
         var core = _core;
+        var captions = _windowsCaptionWorker;
+        var saved = Output;
         await Task.Run(() =>
         {
             if (!core.WaitForExit(5000)) { try { core.Kill(); } catch { } }
+            WaitForWindowsCaptions(captions);
         });
-        var saved = Output;
+        if (!ReferenceEquals(_core, core)) return saved;
         LastSaved = saved;
         MainWindow.Log($"recording stopped by user: {saved} exit={(core.HasExited ? core.ExitCode : -1)}");
         Cleanup();
@@ -147,6 +171,7 @@ internal sealed class Recorder
         if (_core == null) return;
         _stop!.Set();
         if (!_core.WaitForExit(5000)) { try { _core.Kill(); } catch { } }
+        WaitForWindowsCaptions(_windowsCaptionWorker);
         Cleanup();
     }
 
@@ -158,14 +183,25 @@ internal sealed class Recorder
         code = _core.ExitCode;
         MainWindow.Log($"recording ended by itself: {Output} exit={code}");
         LastSaved = code == 0 ? Output : LastSaved;
+        _stop?.Set();
+        WaitForWindowsCaptions(_windowsCaptionWorker);
         Cleanup();
         return true;
     }
 
     private void Cleanup()
     {
+        _windowsCaptionWorker?.Dispose();
+        _windowsCaptionWorker = null;
         _core?.Dispose();
         _core = null;
+        if (_temporaryCaptionSources is { } sources)
+        {
+            try { File.Delete(sources); }
+            catch (IOException ex) { MainWindow.Log("Temporary caption audio cleanup failed: " + ex.Message); }
+            catch (UnauthorizedAccessException ex) { MainWindow.Log("Temporary caption audio cleanup failed: " + ex.Message); }
+            _temporaryCaptionSources = null;
+        }
         _stop?.Dispose(); _stop = null;
         _pause?.Dispose(); _pause = null;
         _levels?.Dispose(); _levels = null;
@@ -173,6 +209,40 @@ internal sealed class Recorder
         _clock.Reset();
         State = RecState.Idle;
         TranscriberRunning = false;
+    }
+
+    // ------------------------------------------------------------------ devices
+
+    /// <summary>A recording device. IsDefault: the Windows default communications device
+    /// (the headset calls use), which the core records when no device is chosen.</summary>
+    public sealed record MicDevice(string Id, string Name, bool IsDefault);
+
+    /// <summary>Recording devices, from the core's --list-mics.</summary>
+    public static List<MicDevice> ListMics()
+    {
+        var list = new List<MicDevice>();
+        try
+        {
+            var psi = new ProcessStartInfo(Path.Combine(Dir, "pedro-audio-recorder-core.exe"), "--list-mics")
+            {
+                UseShellExecute = false, CreateNoWindow = true,
+                RedirectStandardOutput = true, RedirectStandardError = true,
+                StandardOutputEncoding = System.Text.Encoding.UTF8,
+            };
+            using var p = Process.Start(psi);
+            if (p == null) return list;
+            p.ErrorDataReceived += (_, _) => { };
+            p.BeginErrorReadLine();
+            string output = p.StandardOutput.ReadToEnd();
+            p.WaitForExit(5000);
+            foreach (var line in output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                var f = line.Split('\t');
+                if (f.Length >= 3) list.Add(new MicDevice(f[0], f[1], f[2].Contains('c')));
+            }
+        }
+        catch (Exception ex) { MainWindow.Log("list mics failed: " + ex.Message); }
+        return list;
     }
 
     // ------------------------------------------------------------------ transcriber
@@ -197,23 +267,41 @@ internal sealed class Recorder
         return null;
     }
 
-    private static bool StartTranscriber(string wav, string stopEvent)
+    private static void WaitForWindowsCaptions(Process? process)
     {
-        string? py = PythonPath(), script = ScriptPath();
-        if (py == null || script == null) return false;
+        if (process == null) return;
         try
         {
-            var p = Process.Start(new ProcessStartInfo(py,
-                $"-I \"{script}\" --wav \"{wav}\" --stop-event \"{stopEvent}\" --parent-pid {Environment.ProcessId}")
-            { UseShellExecute = false, CreateNoWindow = true });
-            if (p == null) return false;
-            try { p.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { }
-            p.Dispose();
-            return true;
+            if (!process.WaitForExit(20000))
+            {
+                process.Kill();
+                process.WaitForExit(1000);
+            }
         }
-        catch
+        catch (InvalidOperationException) { }
+        catch (System.ComponentModel.Win32Exception) { }
+    }
+
+    private static Process? StartTranscriber(string wav, string stopEvent, string pauseEvent)
+    {
+        string? py = PythonPath(), script = ScriptPath();
+        if (py == null || script == null) return null;
+        try
         {
-            return false;
+            var start = new ProcessStartInfo(py) { UseShellExecute = false, CreateNoWindow = true };
+            // Windows speech recognition is the only engine (Whisper was removed 2026-12-01).
+            foreach (var arg in new[] { "-I", script, "--wav", wav, "--stop-event", stopEvent,
+                         "--parent-pid", Id, "--engine", "windows-live-captions", "--pause-event", pauseEvent,
+                         "--include-mic", "--locale", AppSettings.SpeechLanguage })
+                start.ArgumentList.Add(arg);
+            var p = Process.Start(start);
+            if (p != null) { try { p.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { } }
+            return p;
+        }
+        catch (Exception ex)
+        {
+            MainWindow.Log("transcriber start failed: " + ex.Message);
+            return null;
         }
     }
 }

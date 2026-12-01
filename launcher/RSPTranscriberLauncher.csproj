@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Native messaging host the RSP Supply browser extension uses to open RSP Supply Transcriber.
+       WinExe: no console window when the browser starts it; stdin/stdout still work (browser pipes). -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net9.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>RSP Supply Transcriber Launcher</AssemblyName>
+    <RootNamespace>RSPTranscriberLauncher</RootNamespace>
+    <Product>RSP Supply Transcriber</Product>
+  </PropertyGroup>
+</Project>

@@ -386,23 +386,65 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    // Recording devices for the app's microphone picker, one per line (UTF-8):
+    // <endpoint id> TAB <name> TAB <flags: "d" = Windows default device,
+    // "c" = Windows default communications device, "-" = neither>
+    if (argc > 1 && std::string(argv[1]) == "--list-mics") {
+        auto default_id = [&](ERole role) {
+            std::wstring result;
+            ComPtr<IMMDevice> def;
+            if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eCapture, role, &def))) {
+                LPWSTR id = nullptr;
+                if (SUCCEEDED(def->GetId(&id)) && id) { result = id; CoTaskMemFree(id); }
+            }
+            return result;
+        };
+        const std::wstring console_id = default_id(eConsole), comms_id = default_id(eCommunications);
+        ComPtr<IMMDeviceCollection> collection;
+        if (SUCCEEDED(enumerator->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE, &collection))) {
+            UINT count = 0; collection->GetCount(&count);
+            for (UINT i = 0; i < count; ++i) {
+                ComPtr<IMMDevice> device;
+                if (FAILED(collection->Item(i, &device))) continue;
+                LPWSTR id = nullptr;
+                if (FAILED(device->GetId(&id)) || !id) continue;
+                std::wstring flags = std::wstring(console_id == id ? L"d" : L"") + (comms_id == id ? L"c" : L"");
+                if (flags.empty()) flags = L"-";
+                std::wstring line = std::wstring(id) + L"\t" + endpoint_name(device.Get()) + L"\t" + flags + L"\n";
+                CoTaskMemFree(id);
+                const int n = WideCharToMultiByte(CP_UTF8, 0, line.c_str(), static_cast<int>(line.size()), nullptr, 0, nullptr, nullptr);
+                std::string utf8(static_cast<size_t>(n), '\0');
+                WideCharToMultiByte(CP_UTF8, 0, line.c_str(), static_cast<int>(line.size()), utf8.data(), n, nullptr, nullptr);
+                fwrite(utf8.data(), 1, utf8.size(), stdout);
+            }
+        }
+        fflush(stdout);
+        if (SUCCEEDED(hr)) CoUninitialize();
+        return 0;
+    }
+
     const std::string output = argc > 1 ? argv[1] : "pedro-audio.wav";
     int seconds = 0;
     std::string stop_event_name;
     std::string pause_event_name;
     std::string control_id;
+    std::string mic_id;   // endpoint id from --list-mics; empty = the Windows default communications device
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::string(argv[i]) == "--seconds") seconds = std::max(1, std::stoi(argv[i + 1]));
         if (std::string(argv[i]) == "--stop-event") stop_event_name = argv[i + 1];
         if (std::string(argv[i]) == "--pause-event") pause_event_name = argv[i + 1];
         if (std::string(argv[i]) == "--control-id") control_id = argv[i + 1];
+        if (std::string(argv[i]) == "--mic-id") mic_id = argv[i + 1];
     }
     bool use_mic = true;
     for (int i = 1; i < argc; ++i)
         if (std::string(argv[i]) == "--no-mic") use_mic = false;
-    bool want_sources = true;  // <name>.sources.wav is only needed by the Whisper transcriber
+    bool want_sources = true;  // <name>.sources.wav provides separate tracks for transcription
     for (int i = 1; i < argc; ++i)
         if (std::string(argv[i]) == "--no-sources") want_sources = false;
+    bool write_wav = true;  // --no-wav: transcript only, keep capturing for levels/sources
+    for (int i = 1; i < argc; ++i)
+        if (std::string(argv[i]) == "--no-wav") write_wav = false;
     HANDLE stop_event = stop_event_name.empty() ? nullptr : OpenEventA(SYNCHRONIZE, FALSE, stop_event_name.c_str());
     HANDLE pause_event = pause_event_name.empty() ? nullptr : OpenEventA(SYNCHRONIZE, FALSE, pause_event_name.c_str());
     HANDLE control_mapping = control_id.empty() ? nullptr : OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, ("Local\\RSPAudioLevels_" + control_id).c_str());
@@ -422,7 +464,7 @@ int main(int argc, char** argv) {
     if (!inspect_format("render", render_format)) return 6;
 
     WavWriter wav;
-    if (!wav.open(output, kOutputRate)) { std::cerr << "Cannot open output\n"; CoTaskMemFree(render_format); return 2; }
+    if (write_wav && !wav.open(output, kOutputRate)) { std::cerr << "Cannot open output\n"; CoTaskMemFree(render_format); return 2; }
     // Side file for the live transcript: left = PC audio, right = microphone, 16 kHz.
     // Lets the transcriber label who said what without separating a mixed signal.
     const std::string stem = output.size() > 4 && _stricmp(output.c_str() + output.size() - 4, ".wav") == 0
@@ -439,12 +481,24 @@ int main(int argc, char** argv) {
     std::cerr << "starting loopback thread\n";
     std::thread render_thread(capture_thread, render_args);
 
-    // Microphone (Poly BT700 when present, else the default recording device).
+    // Microphone: the one chosen in the app (--mic-id), else the Windows default communications device.
     // Optional: if it cannot be opened the recording continues with system audio only.
     SampleQueue mic_queue;
     std::thread mic_thread;
     if (use_mic) {
-        ComPtr<IMMDevice> mic = find_endpoint(enumerator.Get(), eCapture, L"Poly BT700");
+        ComPtr<IMMDevice> mic;
+        if (!mic_id.empty()) {
+            const std::wstring wid(mic_id.begin(), mic_id.end());   // endpoint ids are ASCII
+            if (FAILED(hr = enumerator->GetDevice(wid.c_str(), &mic)) || !mic) {
+                log_hr("chosen microphone not available; using the Windows default", hr);
+                mic.Reset();
+            }
+        }
+        // The default communications device is the headset calls use; the plain default
+        // can be a loopback input such as Stereo Mix, which would double the PC audio.
+        if (!mic && FAILED(hr = enumerator->GetDefaultAudioEndpoint(eCapture, eCommunications, &mic)) &&
+            FAILED(hr = enumerator->GetDefaultAudioEndpoint(eCapture, eConsole, &mic)))
+            log_hr("GetDefaultAudioEndpoint capture", hr);
         ComPtr<IAudioClient> mic_client;
         WAVEFORMATEX* mic_format = nullptr;
         if (mic && SUCCEEDED(hr = mic->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
@@ -514,7 +568,7 @@ int main(int argc, char** argv) {
             }
             sources.write_pcm16(pedro_audio::float_to_pcm16(sources_block));
         }
-        if (!wav.write_pcm16(pedro_audio::float_to_pcm16(stereo))) { std::cerr << "WAV write failed\n"; break; }
+        if (write_wav && !wav.write_pcm16(pedro_audio::float_to_pcm16(stereo))) { std::cerr << "WAV write failed\n"; break; }
         output_frames += n;
         // Shared levels for the app: [0] = PC audio, [1] = microphone. Short-term RMS of
         // exactly what is being written, so silence reads as silence. The app uses them
@@ -537,7 +591,7 @@ int main(int argc, char** argv) {
     render_thread.join();
     if (mic_thread.joinable()) mic_thread.join();
     if (input_thread.joinable()) { stop_input = true; input_thread.join(); }
-    wav.close();
+    if (write_wav) wav.close();
     if (write_sources) sources.close();
     if (stop_event) CloseHandle(stop_event);
     if (pause_event) CloseHandle(pause_event);

@@ -1,11 +1,16 @@
 """RSP Audio Recorder - live transcription worker.
 
 Follows the audio that pedro-audio-recorder-core.exe is writing and transcribes
-it with faster-whisper while the recording is still running. The core writes
+it with Windows speech recognition (the Live Captions backend, see
+live_captions_worker.py) while the recording is still running. The core writes
 <name>.sources.wav (16 kHz, left = PC audio, right = microphone) next to the
-mixed <name>.wav; each channel is transcribed separately so every line is
-labelled with where it came from. (Without a sources file the mixed WAV is
-used and lines carry no source.)
+mixed <name>.wav; each channel goes to its own recognizer so every line is
+labelled with where it came from.
+
+Windows speech recognition is the only engine. English needs the Windows
+English (US) V10 speech pack for the signed-in user; without it the recording
+gets an error line and no transcript. There is no offline fallback: Whisper was
+removed on 2026-12-01 and must not come back.
 
 Started by the recorder app for every recording:
 
@@ -17,19 +22,16 @@ Output, next to the WAV (this is the transcript history the viewer reads):
 
   <name>.transcript.jsonl   append-only, one JSON object per line
       {"type": "meta", "audio": str, "started": iso8601}
-      {"type": "model", "model": str, "device": str}
-      {"type": "language", "language": "en", "probability": 0.98}
-      {"type": "segment", "start": 12.3, "end": 15.9, "text": "...", "source": "pc" | "mic" | null}
+      {"type": "model", "model": str, "device": "windows", "package": str, "source": "pc" | "mic"}
+      {"type": "language", "language": "en-US" | "es-MX" | "zh-CN", "probability": 1.0, "source": "pc" | "mic"}
+      {"type": "segment", "start": 12.3, "end": 15.9, "text": "...", "source": "pc" | "mic"}
       {"type": "done", "duration": 431.2}
       {"type": "error", "message": "..."}
 
   <name>.live.json          rewritten ~once per second while recording, deleted at the end
       {"status": "loading" | "listening" | "finishing" | "error",
-       "message": str, "partials": {"pc": str, "mic": str}, "position": float, "updated": epoch}
-
-Streaming approach (per source): audio after the last committed point is
-re-transcribed about once a second; a word is committed once two consecutive
-passes agree on it, and the uncommitted tail is published as the live line.
+       "message": str, "partials": {"pc": str, "mic": str}, "partialStarts": {"pc": float, "mic": float},
+       "position": float, "updated": epoch}
 """
 
 from __future__ import annotations
@@ -38,22 +40,15 @@ import argparse
 import ctypes
 import json
 import os
-import re
 import sys
+from threading import Event
 import time
 import traceback
 from datetime import datetime, timezone
 
 import numpy as np
 
-SR = 16000                 # whisper sample rate
-TICK = 0.35                # seconds between file polls
-MIN_NEW_AUDIO = 0.9        # re-transcribe after this much new audio
-TRIM_AT = 12.0             # window longer than this: drop audio up to the last committed sentence
-LANG_MIN_SPEECH = 4.0      # seconds of detected speech before trying to lock the language
-LANG_MAX_SPEECH = 10.0     # after this much speech, lock the best guess even if unsure
-HARD_LIMIT = 24.0          # window longer than this with no sentence end: cut at the commit point
-IDLE_COMMIT = 1.6          # no new audio for this long (pause / silence): commit everything
+SR = 16000                 # sample rate of the recorder's sources file
 
 DEBUG = os.environ.get("RSP_TRANSCRIBER_DEBUG") == "1"
 LOG_DIR = os.path.join(os.environ.get("LOCALAPPDATA", "."), "RSP-Audio-Recorder")
@@ -105,30 +100,6 @@ def process_alive(pid: int | None) -> bool:
         return _k32.WaitForSingleObject(ctypes.c_void_p(h), 0) != 0  # WAIT_TIMEOUT = still running
     finally:
         _k32.CloseHandle(ctypes.c_void_p(h))
-
-
-def prepare_cuda_dlls() -> None:
-    """ctranslate2 needs cuBLAS/cuDNN on Windows; torch's CUDA wheel ships them."""
-    try:
-        import torch
-
-        lib = os.path.join(os.path.dirname(torch.__file__), "lib")
-        if os.path.isdir(lib):
-            os.add_dll_directory(lib)
-            os.environ["PATH"] = lib + os.pathsep + os.environ.get("PATH", "")
-    except Exception as exc:
-        log(f"CUDA DLL setup skipped: {exc}")
-
-
-def pick_device() -> str:
-    try:
-        import ctranslate2
-
-        if ctranslate2.get_cuda_device_count() > 0:
-            return "cuda"
-    except Exception as exc:
-        log(f"CUDA detection failed: {exc}")
-    return "cpu"
 
 
 # --------------------------------------------------------------------------- #
@@ -227,8 +198,9 @@ class Output:
         self.jsonl = stem + ".transcript.jsonl"
         self.live = stem + ".live.json"
         self.status = "loading"
-        self.message = "Loading speech model…"
+        self.message = "Loading speech modelΓÇª"
         self.partials: dict[str, str] = {}
+        self.partial_starts: dict[str, float] = {}   # session time where each pending line begins
         self.position = 0.0
 
     def append(self, **obj) -> None:
@@ -239,6 +211,7 @@ class Output:
         for k, v in changes.items():
             setattr(self, k, v)
         data = {"status": self.status, "message": self.message, "partials": self.partials,
+                "partialStarts": self.partial_starts,
                 "position": round(self.position, 2), "updated": time.time()}
         tmp = self.live + ".tmp"
         try:
@@ -248,8 +221,12 @@ class Output:
         except OSError as exc:  # viewer may be reading it; next tick retries
             log(f"live.json write skipped: {exc}")
 
-    def set_partial(self, source: str | None, text: str) -> None:
+    def set_partial(self, source: str | None, text: str, start: float | None = None) -> None:
         self.partials[source or "mixed"] = text
+        if text and start is not None:
+            self.partial_starts[source or "mixed"] = round(start, 2)
+        else:
+            self.partial_starts.pop(source or "mixed", None)
 
     def finish(self) -> None:
         try:
@@ -258,423 +235,193 @@ class Output:
             pass
 
 
-# --------------------------------------------------------------------------- #
-# Streaming transcription
-# --------------------------------------------------------------------------- #
+def run_windows_captions(args, out: Output, stop) -> int:
+    # The app launches Python in isolated mode, so resolve the trusted sibling explicitly.
+    from importlib.util import module_from_spec, spec_from_file_location
+    from pathlib import Path
+    from queue import Empty, SimpleQueue
 
-_HALLUCINATIONS = re.compile(
-    r"^(thank you\.?|thanks for watching!?|thank you for watching\.?|you|bye\.?|"
-    r"subtitles by.*|gracias\.?|\.+|…)$", re.IGNORECASE)
+    spec = spec_from_file_location("live_captions_worker", Path(__file__).with_name("live_captions_worker.py"))
+    backend_module = module_from_spec(spec)
+    spec.loader.exec_module(backend_module)
+    model_name = backend_module.MODEL_NAMES[args.locale]
 
+    pause = open_event(args.pause_event)
+    if (args.stop_event and not stop) or (args.pause_event and not pause):
+        raise RuntimeError("Could not open the Windows caption recording controls.")
 
-def _norm(word: str) -> str:
-    return re.sub(r"[^\w']", "", word.lower())
+    events = SimpleQueue()
+    backend = backend_module.CaptionBackend(Event(), locale=args.locale)
+    tail = WavTail(os.path.splitext(args.wav)[0] + ".sources.wav")
+    streams = {}
+    mic_failure = False
+    frames = 0
 
+    def enqueue(source, kind, **fields):
+        events.put((source, kind, fields))
 
-class W:
-    """One recognised word with absolute session times."""
-    __slots__ = ("start", "end", "text")
-
-    def __init__(self, start: float, end: float, text: str):
-        self.start, self.end, self.text = start, end, text
-
-
-def words_from(segments, offset: float, limit: float) -> list[W]:
-    """Flatten whisper segments to words, dropping likely hallucinations."""
-    out: list[W] = []
-    for s in segments:
-        text = s.text.strip()
-        if not text:
-            continue
-        if s.no_speech_prob > 0.6 and s.avg_logprob < -0.8:
-            continue
-        if s.compression_ratio > 2.4:  # repetition loop
-            continue
-        if _HALLUCINATIONS.match(text) and (s.end - s.start) < 2.5:
-            continue
-        for w in s.words or []:
-            if not w.word.strip() or w.start > limit + 0.3:
-                continue
-            out.append(W(offset + w.start, offset + min(w.end, limit), w.word))
-    return out
-
-
-def join(words: list[W]) -> str:
-    return "".join(w.text for w in words).strip()
-
-
-class Language:
-    """Language shared by all sources: locked once, from whichever source speaks first."""
-
-    def __init__(self, value: str | None):
-        self.value = value
-
-
-class Streamer:
-    """LocalAgreement streaming of one audio source: words are committed once two
-    consecutive passes agree."""
-
-    def __init__(self, model, out: Output, lang: Language, source: str | None):
-        self.model = model
-        self.out = out
-        self.lang = lang
-        self.source = source
-        self.buf = np.zeros(0, dtype=np.float32)  # audio window being re-transcribed
-        self.base = 0.0                           # session time of buf[0]
-        self.unprocessed = 0.0                    # audio added since last pass
-        self.wc: list[str] = []                   # committed words still inside the window (normalised)
-        self.prev: list[W] = []                   # previous pass's uncommitted words
-        self.line: list[W] = []                   # committed words not yet written as a segment
-        self.tail: list[str] = []                 # last few committed words (normalised)
-        self.history: list[str] = []              # last ~40 committed words (normalised)
-        self.empty_passes = 0                     # consecutive passes that heard nothing
-        self.context = ""                         # text already cut out of the window, used as prompt
-
-    @property
-    def duration(self) -> float:
-        return self.base + len(self.buf) / SR
-
-    def add(self, audio: np.ndarray) -> None:
-        if len(audio):
-            self.buf = np.concatenate([self.buf, audio])
-            self.unprocessed += len(audio) / SR
-
-    def due(self) -> bool:
-        return self.unprocessed >= MIN_NEW_AUDIO
-
-    def _detect_language(self) -> None:
-        """Lock the language once there is enough actual speech to judge it.
-
-        Detecting on a few seconds of room/mic noise gives confident-looking wrong
-        answers (e.g. Norwegian for English), and a wrong lock makes whisper
-        translate. So: collect VAD speech first, require a clear winner, and only
-        settle for the best guess after plenty of speech.
-        """
-        if self.lang.value or len(self.buf) < SR * 2:
-            return
-        try:
-            from faster_whisper.vad import VadOptions, get_speech_timestamps
-
-            spans = get_speech_timestamps(self.buf, VadOptions(min_silence_duration_ms=300))
-            speech = np.concatenate([self.buf[t["start"]:t["end"]] for t in spans]) if spans else np.zeros(0, np.float32)
-            if len(speech) < SR * LANG_MIN_SPEECH:
+    def apply_events():
+        while True:
+            try:
+                source, kind, event = events.get_nowait()
+            except Empty:
                 return
-            lang, prob, _ = self.model.detect_language(speech[:SR * 30])
-        except Exception as exc:
-            log(f"language detection failed: {exc}")
+            if kind == "partial":
+                out.set_partial(source, event["text"], event["start"])
+            elif kind == "segment" and event["text"]:
+                out.append(type="segment", start=round(event["start"], 2), end=round(event["end"], 2),
+                           text=event["text"], source=source)
+                out.set_partial(source, "")
+
+    def report_mic_error(error):
+        nonlocal mic_failure
+        mic_failure = True
+        message = f"Microphone transcription failed: {error}"
+        log(message)
+        out.append(type="error", message=message)
+
+    def read_sources():
+        nonlocal frames
+        if not tail._open():
             return
-        enough = len(speech) >= SR * LANG_MAX_SPEECH
-        if DEBUG:
-            log(f"[{self.source}] language guess {lang} ({prob:.2f}) on {len(speech) / SR:.1f}s of speech")
-        if prob >= 0.8 or enough:
-            self.lang.value = lang
-            self.out.append(type="language", language=lang, probability=round(float(prob), 3))
-            log(f"language locked: {lang} ({prob:.2f}) after {len(speech) / SR:.1f}s of speech")
+        if tail.rate != SR or tail.channels != 2:
+            raise RuntimeError("The recorder did not provide a 16 kHz stereo source file.")
+        tracks = tail.read()
+        frames += len(tracks)
+        # The recorder writes both channels against the same sample clock, including silence.
+        # This keeps PC and microphone offsets comparable through pauses and delayed captions.
+        for source, channel in (("pc", 0), ("mic", 1)):
+            stream = streams.get(source)
+            if stream is None or (source == "mic" and mic_failure):
+                continue
+            try:
+                if stream.error:
+                    raise RuntimeError(stream.error)
+                if len(tracks):
+                    stream.write(np.rint(tracks[:, channel] * 32768).astype("<i2").tobytes())
+            except Exception as exc:
+                if source == "pc":
+                    raise
+                report_mic_error(exc)
 
-    def _flush_line(self) -> None:
-        if not self.line:
-            return
-        text = join(self.line)
-        if text:
-            self.out.append(type="segment", start=round(self.line[0].start, 2),
-                            end=round(self.line[-1].end, 2), text=text, source=self.source)
-        self.line = []
+    verified_model = False
 
-    def _uncommitted(self, words: list[W]) -> list[W]:
-        """Words of this pass that come after what is already committed.
+    def verify_model():
+        nonlocal verified_model
+        if backend.pack and not verified_model:
+            for source in streams:
+                out.append(type="model", model=model_name, device="windows",
+                           package=backend.pack, source=source)
+                out.append(type="language", language=args.locale, probability=1.0, source=source)
+            verified_model = True
 
-        self.wc lists the committed words whose audio may still be in the window
-        (after a cut, possibly only the end of that list is still audible). Word
-        timings drift between passes, so they are matched by text, allowing up to
-        two leading fragment words.
-        """
-        wc = self.wc
-        if not wc:
-            # Drop a leading fragment that repeats the last committed word.
-            if words and self.tail and _norm(words[0].text) == self.tail[-1] and words[0].start < self.base + 1.0:
-                return words[1:]
-            return words
-
-        def run(j: int, k: int) -> int:
-            m = 0
-            while k + m < len(wc) and j + m < len(words) and _norm(words[j + m].text) == wc[k + m]:
-                m += 1
-            return m
-
-        # Best: some suffix wc[k:] appears in full at the start of this pass.
-        best = None
-        for k in range(len(wc)):
-            for j in range(3):
-                m = run(j, k)
-                if m == len(wc) - k and m > 0 and (best is None or m > best[2]):
-                    best = (j, k, m)
-        if best:
-            return words[best[0] + best[2]:]
-        # Partial agreement (whisper re-worded a committed word): skip the same count.
-        j, m = max(((j, run(j, 0)) for j in range(3)), key=lambda t: t[1])
-        if m > 0:
-            return words[j + len(wc):]
-        # None of the committed words were heard again (whisper skipped the clipped
-        # tail before the cut), so everything in this pass is new. Timing is no help
-        # here: whisper places the first word at the very start of the window.
-        return words
-
-    def _commit(self, words: list[W]) -> None:
-        for w in words:
-            self.line.append(w)
-            self.wc.append(_norm(w.text))
-            self.history = (self.history + [_norm(w.text)])[-40:]
-            self.tail = (self.tail + [_norm(w.text)])[-3:]
-            # Write a segment at each sentence end (or every ~25 words).
-            if w.text.rstrip().endswith((".", "?", "!")) or len(self.line) >= 25:
-                self._flush_line()
-
-    def _drop_repeat(self, new: list[W]) -> list[W]:
-        """Drop a prefix of `new` that repeats the most recent committed words.
-
-        With only a scrap of the last sentence left in the window, whisper tends to
-        echo that sentence back from its prompt. A run of 3+ words identical to the
-        end of the transcript (or all of `new`, if shorter) is that echo.
-        """
-        hist = self.history
-        for k in range(min(len(new), len(hist)), 0, -1):
-            if k < 3 and k != len(new):
-                break
-            if [_norm(w.text) for w in new[:k]] == hist[-k:] and (k >= 3 or k == len(new) >= 2):
-                if DEBUG:
-                    log(f"[{self.source}] dropped repeated words: {join(new[:k])}")
-                return new[k:]
-        return new
-
-    def _remember(self, words: list[W]) -> None:
-        """Words leaving the window become prompt context. (Text that is still in the
-        window must not be in the prompt: whisper then skips it as already said.)"""
-        text = join(words)
-        if text:
-            self.context = (self.context + " " + text)[-220:]
-
-    def _trim(self, to: float) -> None:
-        cut = int(max(0.0, min(to - self.base, len(self.buf) / SR)) * SR)
-        if cut > 0:
-            self.buf = self.buf[cut:]
-            self.base += cut / SR
-
-    def step(self, final: bool = False) -> None:
-        """Re-transcribe the window, commit agreed words, publish the rest as the live line."""
-        self.unprocessed = 0.0
-        window = len(self.buf) / SR
-        if window < 0.4:
-            self.out.set_partial(self.source, "")
-            return
-
-        self._detect_language()
-        segments, _ = self.model.transcribe(
-            self.buf,
-            language=self.lang.value,
-            beam_size=5 if final else 1,
-            vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 400},
-            condition_on_previous_text=False,
-            initial_prompt=self.context or None,
-            word_timestamps=True,
-            temperature=0.0,
-        )
-        words = words_from(segments, self.base, window)
-        new = self._drop_repeat(self._uncommitted(words))
-        first_new = len(words) - len(new)
-        if DEBUG:
-            log(f"[{self.source}] pass base={self.base:.2f} win={window:.2f} wc={self.wc} "
-                f"words={[w.text.strip() for w in words]} new={[w.text.strip() for w in new]} "
-                f"prev={[w.text.strip() for w in self.prev]}")
-
-        if final:
-            self._commit(new)
-            self._flush_line()
-            self._remember(words)
-            self.prev, self.wc = [], []
-            self._trim(self.duration)
-            self.out.set_partial(self.source, "")
-            return
-
-        # LocalAgreement: commit the longest common prefix with the previous pass.
-        if not words:
-            # An empty pass is either silence or a one-off miss (whisper sometimes
-            # filters out a whole segment). Keep the pending words; only after two
-            # empty passes in a row treat it as silence: keep what was last heard,
-            # then drop all but a short tail of audio.
-            self.empty_passes += 1
-            if self.empty_passes >= 2 and window > 3.0:
-                if self.prev and self.lang.value is not None:
-                    self._commit(self.prev)
-                self._flush_line()
-                self._remember(self.prev)
-                self._trim(self.duration - 1.0)
-                self.wc, self.prev = [], []
-            self.out.set_partial(self.source, join(self.line + self.prev))
-            return
-        self.empty_passes = 0
-
-        agreed = 0
-        while (agreed < len(new) and agreed < len(self.prev)
-               and _norm(new[agreed].text) == _norm(self.prev[agreed].text)):
-            agreed += 1
-        if self.lang.value is None:
-            agreed = 0  # show it live, but commit nothing until the language is known
-        self._commit(new[:agreed])
-        self.prev = new[agreed:]
-        committed_upto = first_new + agreed  # words[:committed_upto] are committed
-
-        if window > TRIM_AT:
-            # Keep the window short: cut after the last committed sentence, or after
-            # the last committed word when one sentence runs too long. Cut in the gap
-            # before the next word, leaving ~0.6 s of lead-in (whisper tends to drop
-            # a word that starts at the very first sample).
-            def cut_after(i: int) -> float:
-                end = words[i].end
-                if i + 1 < len(words):
-                    end = min(end, words[i + 1].start)
-                return end - 0.6
-
-            ends = [i for i in range(committed_upto)
-                    if words[i].text.rstrip().endswith((".", "?", "!"))]
-            if ends:
-                i = ends[-1]
-                cut = cut_after(i)
-                self._remember(words[:i + 1])
-                self._trim(cut)
-                # Committed words that (partly) remain after the cut, lead-in included.
-                self.wc = [_norm(w.text) for w in words[:committed_upto] if w.end > cut]
-            elif window > HARD_LIMIT and committed_upto > 0:
-                self._flush_line()
-                cut = cut_after(committed_upto - 1)
-                self._remember(words[:committed_upto])
-                self._trim(cut)
-                self.wc = [_norm(w.text) for w in words[:committed_upto] if w.end > cut]
-
-        self.out.set_partial(self.source, join(self.line + self.prev))
-
-
-# --------------------------------------------------------------------------- #
-# Main loop
-# --------------------------------------------------------------------------- #
-
-def load_model(name: str, device: str):
-    from faster_whisper import WhisperModel
-
-    compute = "float16" if device == "cuda" else "int8"
     try:
-        return WhisperModel(name, device=device, compute_type=compute, local_files_only=True)
-    except Exception:
-        log(f"model '{name}' not cached; downloading")
-        return WhisperModel(name, device=device, compute_type=compute)
+        out.publish(status="loading", message=f"Loading {model_name} speech pack")
+        backend_module.verified_backend_file()
+        if args.locale == "en-US":
+            backend_module.check_english_v10()
+        backend.open(capture=False)
+        streams["pc"] = backend.open_stream_recognizer(lambda kind, **event: enqueue("pc", kind, **event))
+        if args.include_mic:
+            try:
+                streams["mic"] = backend.open_stream_recognizer(lambda kind, **event: enqueue("mic", kind, **event))
+            except Exception as exc:
+                report_mic_error(exc)
+
+        started = time.monotonic()
+        while not is_signaled(stop) and process_alive(args.parent_pid):
+            read_sources()
+            if not tail.f and time.monotonic() - started > 5:
+                raise RuntimeError("The recorder did not provide the separate audio tracks.")
+            verify_model()
+            if not verified_model and time.monotonic() - started > 15:
+                raise RuntimeError(f"Windows did not confirm loading the {model_name} speech pack.")
+            if verified_model:
+                apply_events()
+            if mic_failure:
+                out.set_partial("mic", "")
+            if verified_model and tail.f:
+                if is_signaled(pause):
+                    listening = "Paused"
+                elif mic_failure:
+                    listening = "Listening to system audio. Microphone transcription unavailable."
+                elif args.include_mic:
+                    listening = "Listening to PC audio and microphone"
+                else:
+                    listening = "Listening to system audio"
+                out.publish(status="listening", message=listening, position=frames / SR)
+            time.sleep(0.15)
+
+        out.publish(status="finishing", message="Finishing transcript")
+        time.sleep(0.6)  # Allow the core to finish writing the sources file.
+        read_sources()
+        for stream in streams.values():
+            stream.finish()
+        for source, stream in streams.items():
+            if source == "mic" and mic_failure:
+                continue
+            try:
+                if not stream.stopped.wait(8):
+                    raise RuntimeError("The Windows recognizer did not finish.")
+                if stream.error:
+                    raise RuntimeError(stream.error)
+            except Exception as exc:
+                if source == "pc":
+                    raise
+                report_mic_error(exc)
+        verify_model()
+        if verified_model:
+            apply_events()
+    finally:
+        try:
+            try:
+                for stream in streams.values():
+                    stream.close()
+            finally:
+                backend.close()
+        finally:
+            tail.close()
+            if pause:
+                _k32.CloseHandle(ctypes.c_void_p(pause))
+    out.append(type="done", duration=round(frames / SR, 2))
+    return 0
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--wav", required=True)
     ap.add_argument("--stop-event")
+    ap.add_argument("--pause-event")
+    ap.add_argument("--include-mic", action="store_true")
+    ap.add_argument("--locale", choices=("en-US", "es-MX", "zh-CN"), default="en-US")
     ap.add_argument("--parent-pid", type=int)
-    ap.add_argument("--model", default=os.environ.get("RSP_WHISPER_MODEL", ""))
-    ap.add_argument("--language", default=os.environ.get("RSP_WHISPER_LANGUAGE", ""))
+    # Windows speech recognition is the only engine. "auto" and --model are accepted and ignored so an
+    # app build from before 2026-12-01 (which could pass them) still starts this worker.
+    ap.add_argument("--engine", choices=("windows-live-captions", "auto"), default="windows-live-captions")
+    ap.add_argument("--model", help=argparse.SUPPRESS)
     args = ap.parse_args()
 
     out = Output(args.wav)
     out.publish()
-    # Written first so the viewer lists the recording while the model loads.
+    # Written first so the viewer lists the recording while the speech pack loads.
     out.append(type="meta", audio=os.path.basename(args.wav),
                started=datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"))
     log(f"start wav={args.wav}")
     stop = open_event(args.stop_event)
 
     try:
-        prepare_cuda_dlls()
-        device = pick_device()
-        model_name = args.model or ("large-v3" if device == "cuda" else "small")
-        t0 = time.time()
-        try:
-            model = load_model(model_name, device)
-        except Exception as exc:
-            if device != "cuda":
-                raise
-            log(f"GPU load failed ({exc}); falling back to CPU")
-            device, model_name = "cpu", "small"
-            model = load_model(model_name, device)
-        log(f"model {model_name} on {device} loaded in {time.time() - t0:.1f}s")
-        out.append(type="model", model=model_name, device=device)
-        if args.language:
-            out.append(type="language", language=args.language, probability=1.0)
-
-        # Prefer the per-source file; the core creates it right after the main WAV.
-        sources = os.path.splitext(args.wav)[0] + ".sources.wav"
-        for _ in range(30):
-            if os.path.exists(sources):
-                break
-            time.sleep(0.1)
-        if os.path.exists(sources):
-            tail = WavTail(sources)
-            labels: list[str | None] = ["pc", "mic"]
-        else:
-            log("no sources file; transcribing the mixed recording")
-            tail = WavTail(args.wav)
-            labels = [None]
-        lang = Language(args.language or None)
-        streamers = [Streamer(model, out, lang, label) for label in labels]
-        out.publish(status="listening", message="Listening")
-        last_audio = time.time()
-        committed_idle = True
-
-        def position() -> float:
-            return max(st.duration for st in streamers)
-
-        while True:
-            stopping = is_signaled(stop) or not process_alive(args.parent_pid)
-            audio = tail.read()
-            if len(audio):
-                for i, st in enumerate(streamers):
-                    st.add(audio[:, min(i, audio.shape[1] - 1)])
-                last_audio = time.time()
-                committed_idle = False
-
-            if stopping:
-                # Core finalises the files within a moment of the stop event.
-                out.publish(status="finishing", message="Finishing transcript")
-                time.sleep(0.6)
-                audio = tail.read()
-                for i, st in enumerate(streamers):
-                    if len(audio):
-                        st.add(audio[:, min(i, audio.shape[1] - 1)])
-                    st.step(final=True)
-                break
-
-            idle = time.time() - last_audio > IDLE_COMMIT
-            if idle and not committed_idle:
-                for st in streamers:
-                    st.step(final=True)  # paused: settle everything
-                committed_idle = True
-            else:
-                for st in streamers:
-                    if st.due():
-                        st.step()
-            out.publish(position=position())
-            time.sleep(TICK)
-
-        out.append(type="done", duration=round(position(), 2))
-        tail.close()
-        log(f"done duration={position():.1f}s")
-        if labels != [None]:
-            try:
-                os.remove(sources)  # only needed while transcribing
-            except OSError as exc:
-                log(f"could not remove sources file: {exc}")
-        return 0
+        return run_windows_captions(args, out, stop)
     except Exception as exc:
         log("ERROR " + traceback.format_exc())
         out.append(type="error", message=str(exc))
+        out.append(type="done", duration=out.position)
         out.publish(status="error", message=str(exc))
         time.sleep(2)
         return 1
     finally:
         out.finish()
+        if stop:
+            _k32.CloseHandle(ctypes.c_void_p(stop))
 
 
 if __name__ == "__main__":

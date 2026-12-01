@@ -100,6 +100,95 @@
         </Setter.Value>
       </Setter>
     </Style>
+    <!-- Dropdown matching the text field -->
+    <Style x:Key="PickerToggle" TargetType="ToggleButton">
+      <Setter Property="Focusable" Value="False"/>
+      <Setter Property="ClickMode" Value="Press"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ToggleButton">
+            <Border x:Name="Bd" CornerRadius="7" BorderThickness="1" BorderBrush="#CDD5E0" Background="White">
+              <TextBlock Text="&#xE70D;" FontFamily="{StaticResource Icons}" FontSize="10" Foreground="{StaticResource Muted}"
+                         HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,11,0"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="Bd" Property="BorderBrush" Value="#AEB8C6"/>
+              </Trigger>
+              <Trigger Property="IsChecked" Value="True">
+                <Setter TargetName="Bd" Property="BorderBrush" Value="{StaticResource Accent}"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="Picker" TargetType="ComboBox">
+      <Setter Property="Height" Value="34"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ComboBox">
+            <Grid>
+              <ToggleButton Style="{StaticResource PickerToggle}"
+                            IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}"/>
+              <ContentPresenter Content="{TemplateBinding SelectionBoxItem}"
+                                ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
+                                Margin="11,0,30,0" VerticalAlignment="Center" HorizontalAlignment="Left" IsHitTestVisible="False">
+                <ContentPresenter.Resources>
+                  <Style TargetType="TextBlock">
+                    <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+                  </Style>
+                </ContentPresenter.Resources>
+              </ContentPresenter>
+              <Popup IsOpen="{TemplateBinding IsDropDownOpen}" Placement="Bottom" AllowsTransparency="True"
+                     Focusable="False" PopupAnimation="Fade" VerticalOffset="4">
+                <Border Background="White" BorderBrush="#D5DCE5" BorderThickness="1" CornerRadius="7" Padding="4"
+                        MinWidth="{Binding ActualWidth, RelativeSource={RelativeSource TemplatedParent}}" Margin="0,0,8,8">
+                  <Border.Effect>
+                    <DropShadowEffect BlurRadius="12" ShadowDepth="2" Opacity="0.15"/>
+                  </Border.Effect>
+                  <ScrollViewer MaxHeight="260" VerticalScrollBarVisibility="Auto">
+                    <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Contained"/>
+                  </ScrollViewer>
+                </Border>
+              </Popup>
+            </Grid>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter Property="Opacity" Value="0.45"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+      <Setter Property="ItemContainerStyle">
+        <Setter.Value>
+          <Style TargetType="ComboBoxItem">
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+              <Setter.Value>
+                <ControlTemplate TargetType="ComboBoxItem">
+                  <Border x:Name="Bd" CornerRadius="5" Padding="9,7" Background="Transparent">
+                    <ContentPresenter/>
+                  </Border>
+                  <ControlTemplate.Triggers>
+                    <Trigger Property="IsHighlighted" Value="True">
+                      <Setter TargetName="Bd" Property="Background" Value="#F0F1F4"/>
+                    </Trigger>
+                    <Trigger Property="IsSelected" Value="True">
+                      <Setter TargetName="Bd" Property="Background" Value="#EAF0FD"/>
+                    </Trigger>
+                  </ControlTemplate.Triggers>
+                </ControlTemplate>
+              </Setter.Value>
+            </Setter>
+          </Style>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
     <Style x:Key="Hint" TargetType="TextBlock">
       <Setter Property="Foreground" Value="{StaticResource Muted}"/>
       <Setter Property="FontSize" Value="12"/>
@@ -141,6 +230,12 @@
         </Setter.Value>
       </Setter>
     </Style>
+    <Style x:Key="SmallButton" TargetType="Button" BasedOn="{StaticResource DialogButton}">
+      <Setter Property="Height" Value="28"/>
+      <Setter Property="MinWidth" Value="112"/>
+      <Setter Property="Padding" Value="10,0"/>
+      <Setter Property="FontSize" Value="12"/>
+    </Style>
     <Style x:Key="PrimaryButton" TargetType="Button" BasedOn="{StaticResource DialogButton}">
       <Setter Property="Background" Value="{StaticResource Accent}"/>
       <Setter Property="BorderBrush" Value="{StaticResource Accent}"/>
@@ -149,43 +244,99 @@
     </Style>
   </Window.Resources>
 
-  <StackPanel Margin="24,20,24,20">
-    <TextBlock Text="File name" Style="{StaticResource Heading}"/>
+  <!-- Settings scroll; Quit / Save / Cancel stay pinned below, so they are always on screen. -->
+  <Grid>
+    <Grid.RowDefinitions>
+      <RowDefinition Height="*"/>
+      <RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+  <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False">
+  <StackPanel Margin="24,20,24,12">
+    <!-- AI accounts: connected in the RSP Supply browser extension (gear, Settings); shown here -->
+    <TextBlock Text="ChatGPT" Style="{StaticResource Heading}"/>
+    <TextBlock x:Name="ChatGptStatus" TextWrapping="Wrap" Foreground="{StaticResource Muted}"/>
+    <ComboBox x:Name="ModelPicker" Style="{StaticResource Picker}" Margin="0,8,0,0" Visibility="Collapsed"
+              SelectionChanged="ModelPicker_SelectionChanged" ToolTip="ChatGPT model for Suggest and follow-up emails"/>
+    <Border Height="1" Background="#E5E7EB" Margin="0,16"/>
+
+    <TextBlock Text="Transcription language" Style="{StaticResource Heading}"/>
+    <ComboBox x:Name="SpeechLanguagePicker" Style="{StaticResource Picker}" SelectedValuePath="Tag">
+      <ComboBoxItem Content="English (United States)" Tag="en-US"/>
+      <ComboBoxItem Content="Spanish (Mexico)" Tag="es-MX"/>
+      <ComboBoxItem Content="Chinese (Simplified, Mainland China)" Tag="zh-CN"/>
+    </ComboBox>
+    <Border Height="18"/>
+
+    <TextBlock Text="Recording name" Style="{StaticResource Heading}"/>
     <Grid>
       <TextBox x:Name="FileNameBox" Style="{StaticResource Field}" TextChanged="FileNameBox_TextChanged"/>
+      <!-- Starts just right of the caret so the blinking cursor never sits on top of it. -->
       <TextBlock x:Name="FileNameHint" Text="Automatic (date and time)" Foreground="{StaticResource Faint}"
-                 Margin="11,0,0,0" VerticalAlignment="Center" IsHitTestVisible="False"/>
+                 Margin="15,0,0,0" VerticalAlignment="Center" IsHitTestVisible="False"/>
     </Grid>
-    <TextBlock x:Name="FolderHint" Style="{StaticResource Hint}"/>
+    <Border Height="18"/>
 
-    <CheckBox x:Name="OpenAfterBox" Content="Open audio file after saving"/>
-    <CheckBox x:Name="TranscriptBox" Content="Live transcript"/>
-    <StackPanel Margin="28,0,0,8" IsEnabled="{Binding IsChecked, ElementName=TranscriptBox}">
-      <RadioButton x:Name="EngineCaptions" GroupName="Engine" Style="{StaticResource Radio}">
-        <TextBlock TextWrapping="Wrap"><Run Text="Windows Live Captions"/><Run Text="  instant, built into Windows" Foreground="{StaticResource Muted}" FontSize="12"/></TextBlock>
-      </RadioButton>
-      <CheckBox x:Name="HideLcBox" Content="Hide the Live Captions window while recording" Margin="28,0,0,8"
-                IsEnabled="{Binding IsChecked, ElementName=EngineCaptions}"/>
-      <RadioButton x:Name="EngineWhisper" GroupName="Engine" Style="{StaticResource Radio}">
-        <TextBlock TextWrapping="Wrap"><Run Text="Whisper on this PC's GPU"/><Run Text="  slower, needs the Python setup" Foreground="{StaticResource Muted}" FontSize="12"/></TextBlock>
-      </RadioButton>
-    </StackPanel>
-    <CheckBox x:Name="MicBox" Content="Record my microphone (applies from the next recording)" Margin="0,0,0,18"/>
+    <TextBlock Text="Transcripts folder" Style="{StaticResource Heading}"/>
+    <Grid>
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="*"/>
+        <ColumnDefinition Width="Auto"/>
+      </Grid.ColumnDefinitions>
+      <TextBox x:Name="FolderBox" Style="{StaticResource Field}" IsReadOnly="True" IsReadOnlyCaretVisible="False"
+               Foreground="{StaticResource Muted}" Focusable="False"/>
+      <Button x:Name="ChangeFolderButton" Grid.Column="1" Content="Change…" Style="{StaticResource DialogButton}"
+              Margin="8,0,0,0" Click="ChangeFolder_Click"/>
+    </Grid>
+    <TextBlock x:Name="DefaultFolderLink" Margin="0,6,0,0" FontSize="12" Visibility="Collapsed">
+      <Hyperlink Click="DefaultFolder_Click" Foreground="{StaticResource Accent}" TextDecorations="None">Use the default folder</Hyperlink>
+    </TextBlock>
+    <Border Height="18"/>
 
-    <TextBlock Text="Show / hide shortcut" Style="{StaticResource Heading}"/>
-    <TextBox x:Name="HotkeyBox" Style="{StaticResource Field}" Width="240" HorizontalAlignment="Left" IsReadOnly="True"
-             IsReadOnlyCaretVisible="False" Cursor="Hand" PreviewKeyDown="HotkeyBox_PreviewKeyDown"
-             GotKeyboardFocus="HotkeyBox_GotKeyboardFocus" LostKeyboardFocus="HotkeyBox_LostKeyboardFocus"/>
-    <TextBlock x:Name="HotkeyHint" Text="Click the box and press a new key combination." Style="{StaticResource Hint}"/>
+    <CheckBox x:Name="SaveAudioBox" Content="Save an audio recording (.wav) with each transcript" Margin="0,0,0,4"/>
+    <Border Height="14"/>
+    <TextBlock Text="Microphone" Style="{StaticResource Heading}"/>
+    <ComboBox x:Name="MicPicker" Style="{StaticResource Picker}" Margin="0,0,0,10"
+              SelectionChanged="MicPicker_SelectionChanged"
+              ToolTip="Input for microphone transcription and saved audio."/>
 
-    <CheckBox x:Name="StartupBox" Content="Start with Windows (runs in the background)" Margin="0,0,0,22"/>
+    <!-- Test: live levels from the capture core, nothing is saved -->
+    <Grid Margin="0,0,0,4">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="78"/>
+        <ColumnDefinition Width="*"/>
+        <ColumnDefinition Width="Auto"/>
+      </Grid.ColumnDefinitions>
+      <Grid.RowDefinitions>
+        <RowDefinition Height="Auto"/>
+        <RowDefinition Height="Auto"/>
+      </Grid.RowDefinitions>
 
-    <DockPanel LastChildFill="False">
-      <Button DockPanel.Dock="Left" Content="Open folder" Style="{StaticResource DialogButton}" Click="Folder_Click"/>
-      <Button DockPanel.Dock="Left" Content="Quit" Style="{StaticResource DialogButton}" Margin="8,0,0,0" Click="Quit_Click"
-              ToolTip="Close RSP Audio Recorder completely (the shortcut stops working)"/>
-      <Button DockPanel.Dock="Right" Content="Cancel" Style="{StaticResource DialogButton}" Margin="8,0,0,0" IsCancel="True"/>
-      <Button DockPanel.Dock="Right" Content="Save" Style="{StaticResource PrimaryButton}" IsDefault="True" Click="Save_Click"/>
-    </DockPanel>
+      <TextBlock Text="Microphone" FontSize="12" Foreground="{StaticResource Muted}" VerticalAlignment="Center"/>
+      <Border x:Name="MicTrack" Grid.Column="1" Height="6" CornerRadius="3" Background="#EEF0F3" VerticalAlignment="Center">
+        <Border x:Name="MicFill" HorizontalAlignment="Left" Width="0" CornerRadius="3" Background="{StaticResource Accent}"/>
+      </Border>
+      <Button x:Name="TestMicButton" Grid.Column="2" Content="Test mic" Style="{StaticResource SmallButton}"
+              Margin="10,0,0,0" Click="TestMic_Click" ToolTip="Speak: the bar moves when the selected microphone hears you"/>
+
+      <TextBlock Grid.Row="1" Text="PC audio" FontSize="12" Foreground="{StaticResource Muted}" VerticalAlignment="Center"/>
+      <Border x:Name="PcTrack" Grid.Row="1" Grid.Column="1" Height="6" CornerRadius="3" Background="#EEF0F3" VerticalAlignment="Center">
+        <Border x:Name="PcFill" HorizontalAlignment="Left" Width="0" CornerRadius="3" Background="#7C3AED"/>
+      </Border>
+      <Button x:Name="TestSoundButton" Grid.Row="1" Grid.Column="2" Content="Play test sound" Style="{StaticResource SmallButton}"
+              Margin="10,6,0,0" Click="TestSound_Click" ToolTip="Plays a short chime: the bar moves when PC audio is captured"/>
+    </Grid>
+    <TextBlock x:Name="TestHint" Style="{StaticResource Hint}" Margin="0,2,0,0"
+               Text=""/>
   </StackPanel>
+  </ScrollViewer>
+
+    <Border Grid.Row="1" BorderBrush="#E5E7EB" BorderThickness="0,1,0,0" Padding="24,12,24,14" Background="White">
+      <DockPanel LastChildFill="False">
+        <Button DockPanel.Dock="Left" Content="Quit" Style="{StaticResource DialogButton}" Click="Quit_Click"
+                ToolTip="Close RSP Supply Transcriber completely (the shortcut stops working)"/>
+        <Button DockPanel.Dock="Right" Content="Cancel" Style="{StaticResource DialogButton}" Margin="8,0,0,0" IsCancel="True"/>
+        <Button DockPanel.Dock="Right" Content="Save" Style="{StaticResource PrimaryButton}" IsDefault="True" Click="Save_Click"/>
+      </DockPanel>
+    </Border>
+  </Grid>
 </Window>

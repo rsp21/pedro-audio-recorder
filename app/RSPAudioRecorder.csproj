@@ -5,11 +5,16 @@
     <UseWPF>true</UseWPF>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <!-- Same exe name as the earlier recorder, so the Start-with-Windows entry keeps working. -->
-    <AssemblyName>pedro-audio-recorder</AssemblyName>
+    <AssemblyName>RSP Supply Transcriber</AssemblyName>
     <RootNamespace>RSPAudioRecorder</RootNamespace>
     <ApplicationIcon>..\assets\rsp-audio-recorder.ico</ApplicationIcon>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
-    <Product>RSP Audio Recorder</Product>
+    <Product>RSP Supply Transcriber</Product>
   </PropertyGroup>
+  <ItemGroup>
+    <None Include="..\transcriber\live_transcriber.py" Link="live_transcriber.py"
+          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Include="..\transcriber\live_captions_worker.py" Link="live_captions_worker.py"
+          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
 </Project>

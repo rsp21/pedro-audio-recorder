@@ -7,16 +7,20 @@ using System.Text.Json;
 
 namespace RSPAudioRecorder;
 
-/// <summary>Where a line was heard: the microphone, PC audio, or (older recordings) unknown.</summary>
+/// <summary>Audio sources identified by the transcript worker.</summary>
 public static class Sources
 {
     public const string Mic = "mic";
     public const string Pc = "pc";
+    public const string WindowsAudio = "windows-audio";
+
+    public static bool IsKnown(string source) => source is Mic or Pc or WindowsAudio;
 
     public static string Label(string? source) => source switch
     {
         Mic => "Microphone",
         Pc => "PC audio",
+        WindowsAudio => "PC + mic",
         _ => "",
     };
 }
@@ -36,14 +40,19 @@ public sealed class Session : INotifyPropertyChanged
     public List<Segment> Segments { get; } = new();
     public DateTime Started { get; private set; }
     public bool Done { get; private set; }
+    /// <summary>The user emptied it with Clear transcript (an empty transcript that is kept on purpose).</summary>
+    public bool Cleared { get; private set; }
     public string? Error { get; private set; }
-    public string? Language { get; private set; }
+    /// <summary>Languages heard, in the order they were locked (each source locks its own).</summary>
+    public List<string> Languages { get; } = new();
 
     // Live state (from .live.json)
     public string LiveStatus { get; private set; } = "";
     public string LiveMessage { get; private set; } = "";
     public Dictionary<string, string> Partials { get; private set; } = new();
-    /// <summary>The live text in order, as (source, text) pieces (Live Captions engine).</summary>
+    /// <summary>Session time where each pending line begins (newer engines; missing: the end).</summary>
+    public Dictionary<string, double> PartialStarts { get; private set; } = new();
+    /// <summary>The live text in order, as (source, text) pieces (written by older versions).</summary>
     public List<(string? Source, string Text)> Parts { get; private set; } = new();
     private double _position;
     private double _finalDuration;
@@ -69,8 +78,13 @@ public sealed class Session : INotifyPropertyChanged
     public double Duration => _finalDuration > 0 ? _finalDuration
         : Math.Max(_position, Segments.Count > 0 ? Segments.Max(s => s.End) : 0);
 
-    public string DurationText => FormatTime(Duration);
+    public string DurationText => FormatDuration(Duration);
     public string TimeText => Started.ToString("h:mm tt", CultureInfo.CurrentCulture);
+
+    /// <summary>Name the user gave this transcript (null: named by its start time).</summary>
+    public string? CustomTitle { get; private set; }
+    /// <summary>Sidebar card heading: the custom name, else the start time.</summary>
+    public string CardTitle => CustomTitle ?? TimeText;
     public string DayLabel
     {
         get
@@ -81,7 +95,23 @@ public sealed class Session : INotifyPropertyChanged
             return d.Year == DateTime.Today.Year ? d.ToString("dddd, MMMM d") : d.ToString("MMMM d, yyyy");
         }
     }
-    public string Title => Started.ToString("dddd, MMMM d · h:mm tt", CultureInfo.CurrentCulture);
+    public string DateTitle
+    {
+        get
+        {
+            var english = CultureInfo.GetCultureInfo("en-US");
+            int day = Started.Day;
+            string suffix = day is 11 or 12 or 13 ? "th" : (day % 10) switch
+            {
+                1 => "st",
+                2 => "nd",
+                3 => "rd",
+                _ => "th"
+            };
+            return Started.ToString("ddd, MMM d", english) + suffix + " · " + Started.ToString("h:mm tt", english);
+        }
+    }
+    public string Title => CustomTitle ?? DateTitle;
     public int WordCount => Segments.Sum(s => s.Text.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length);
 
     public string Preview
@@ -128,6 +158,7 @@ public sealed class Session : INotifyPropertyChanged
         catch (UnauthorizedAccessException) { }
 
         changed |= RefreshLive();
+        changed |= RefreshSpeakers();
         if (changed) RaiseAll();
         return changed;
     }
@@ -146,13 +177,23 @@ public sealed class Session : INotifyPropertyChanged
                         Started = dt;
                     return true;
                 case "language":
-                    Language = r.GetProperty("language").GetString();
+                    if (r.GetProperty("language").GetString() is { Length: > 0 } language && !Languages.Contains(language))
+                        Languages.Add(language);
                     return true;
                 case "segment":
                     string? source = r.TryGetProperty("source", out var src) && src.ValueKind == JsonValueKind.String
                         ? src.GetString() : null;
                     Segments.Add(new Segment(r.GetProperty("start").GetDouble(), r.GetProperty("end").GetDouble(),
                                              r.GetProperty("text").GetString() ?? "", source));
+                    return true;
+                case "title":
+                    var t = r.TryGetProperty("title", out var tt) ? tt.GetString()?.Trim() : null;
+                    CustomTitle = string.IsNullOrEmpty(t) ? null : t;
+                    return true;
+                case "clear":
+                    // The user cleared the transcript: everything before this line is dropped.
+                    Segments.Clear();
+                    Cleared = true;
                     return true;
                 case "done":
                     Done = true;
@@ -169,11 +210,109 @@ public sealed class Session : INotifyPropertyChanged
         return false;
     }
 
+    /// <summary>
+    /// Clears the transcript text. A "clear" record is appended instead of rewriting the
+    /// file, so this also works while a recording is live and its engine keeps appending.
+    /// </summary>
+    public bool ClearText()
+    {
+        try
+        {
+            File.AppendAllText(JsonlPath, JsonSerializer.Serialize(new { type = "clear" }) + "\n");
+        }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+        Refresh();
+        return true;
+    }
+
+    /// <summary>Renames the transcript (appended, like Clear). Empty goes back to the start time.</summary>
+    public bool SetTitle(string? title)
+    {
+        title = title?.Trim();
+        if (string.IsNullOrEmpty(title) || title == DateTitle || title == TimeText) title = "";
+        if ((CustomTitle ?? "") == title) return true;
+        try
+        {
+            File.AppendAllText(JsonlPath, JsonSerializer.Serialize(new { type = "title", title }) + "\n");
+        }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+        Refresh();
+        RaiseAll();
+        return true;
+    }
+
+    /// <summary>Every file that belongs to this recording.</summary>
+    public IEnumerable<string> Files => new[]
+    {
+        JsonlPath, WavPath, LivePath, Stem + ".sources.wav", Stem + ".live.json.tmp", SpeakersPath,
+    }.Where(File.Exists);
+
+    // ---------------------------------------------------------------- speakers
+    // A call transcript names its two sources: the agent (microphone) and the customer (PC audio).
+    // Written by the app (MainWindow.ApplyCallInfo) from what the RSP Supply browser extension knows
+    // about the Zoom call: <name>.speakers.json = {"mic": "...", "pc": "...", "pcDetail": "..."}.
+    public string SpeakersPath => Stem + ".speakers.json";
+    private Dictionary<string, string> _speakers = new();
+    private DateTime _speakersStamp;
+
+    /// <summary>The name shown for a source: the call's agent / customer, else Microphone / PC audio.</summary>
+    public string LabelFor(string? source) =>
+        source != null && _speakers.TryGetValue(source, out var name) && name.Length > 0 ? name : Sources.Label(source);
+
+    /// <summary>Extra detail for a source's label (the customer's number), or "".</summary>
+    public string DetailFor(string? source) =>
+        source == Sources.Pc && _speakers.TryGetValue("pcDetail", out var d) ? d : "";
+
+    public Dictionary<string, string> Speakers => new(_speakers);
+
+    /// <summary>Reloads the speaker names if the file changed. True when they changed.</summary>
+    public bool RefreshSpeakers()
+    {
+        try
+        {
+            if (!File.Exists(SpeakersPath)) { bool had = _speakers.Count > 0; _speakers = new(); return had; }
+            var stamp = File.GetLastWriteTimeUtc(SpeakersPath);
+            if (stamp == _speakersStamp) return false;
+            _speakersStamp = stamp;
+            var next = new Dictionary<string, string>();
+            using var doc = JsonDocument.Parse(File.ReadAllText(SpeakersPath));
+            foreach (var p in doc.RootElement.EnumerateObject())
+                if (p.Value.ValueKind == JsonValueKind.String && p.Value.GetString() is { } v) next[p.Name] = v.Trim();
+            _speakers = next;
+            return true;
+        }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+        catch (JsonException) { return false; }
+    }
+
+    /// <summary>Merges names into <name>.speakers.json (an empty value never erases a known one).</summary>
+    public bool SaveSpeakers(IDictionary<string, string> names)
+    {
+        RefreshSpeakers();
+        var merged = new Dictionary<string, string>(_speakers);
+        foreach (var (k, v) in names)
+            if (!string.IsNullOrWhiteSpace(v)) merged[k] = v.Trim();
+        if (merged.Count == _speakers.Count && merged.All(kv => _speakers.TryGetValue(kv.Key, out var old) && old == kv.Value)) return false;
+        try
+        {
+            File.WriteAllText(SpeakersPath, JsonSerializer.Serialize(merged));
+            _speakers = merged;
+            _speakersStamp = File.GetLastWriteTimeUtc(SpeakersPath);
+            return true;
+        }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+
     private bool RefreshLive()
     {
         bool live = false;
         string status = "", message = "";
         var partials = new Dictionary<string, string>();
+        var partialStarts = new Dictionary<string, double>();
         var parts = new List<(string? Source, string Text)>();
         if (!Done && File.Exists(LivePath))
         {
@@ -189,6 +328,9 @@ public sealed class Session : INotifyPropertyChanged
                         partials[p.Name] = p.Value.GetString() ?? "";
                 else if (r.TryGetProperty("partial", out var single))
                     partials["mixed"] = single.GetString() ?? "";
+                if (r.TryGetProperty("partialStarts", out var pst) && pst.ValueKind == JsonValueKind.Object)
+                    foreach (var p in pst.EnumerateObject())
+                        if (p.Value.ValueKind == JsonValueKind.Number) partialStarts[p.Name] = p.Value.GetDouble();
                 if (r.TryGetProperty("parts", out var pa) && pa.ValueKind == JsonValueKind.Array)
                     foreach (var p in pa.EnumerateArray())
                         parts.Add((p.TryGetProperty("source", out var ps2) && ps2.ValueKind == JsonValueKind.String ? ps2.GetString() : null,
@@ -204,14 +346,16 @@ public sealed class Session : INotifyPropertyChanged
             catch (KeyNotFoundException) { return false; }
             catch (InvalidOperationException) { return false; }
         }
-        if (!live) { partials.Clear(); parts.Clear(); }
+        if (!live) { partials.Clear(); partialStarts.Clear(); parts.Clear(); }
         bool changed = live != IsLive || status != LiveStatus || message != LiveMessage
                        || !partials.OrderBy(k => k.Key).SequenceEqual(Partials.OrderBy(k => k.Key))
+                       || !partialStarts.OrderBy(k => k.Key).SequenceEqual(PartialStarts.OrderBy(k => k.Key))
                        || !parts.SequenceEqual(Parts);
         IsLive = live;
         LiveStatus = status;
         LiveMessage = message;
         Partials = partials;
+        PartialStarts = partialStarts;
         Parts = parts;
         return changed;
     }
@@ -225,6 +369,20 @@ public sealed class Session : INotifyPropertyChanged
                 CultureInfo.InvariantCulture, DateTimeStyles.AssumeLocal, out var dt))
             return dt;
         try { return File.GetCreationTime(JsonlPath); } catch { return DateTime.Now; }
+    }
+
+    /// <summary>12s, 1m 43s, 1h 2m 16s, 3d 2s: largest unit first, zero units left out.</summary>
+    public static string FormatDuration(double seconds)
+    {
+        long total = (long)Math.Max(0, Math.Floor(seconds));
+        if (total == 0) return "0s";
+        var parts = new List<string>(4);
+        long d = total / 86400, h = total / 3600 % 24, m = total / 60 % 60, s = total % 60;
+        if (d > 0) parts.Add($"{d}d");
+        if (h > 0) parts.Add($"{h}h");
+        if (m > 0) parts.Add($"{m}m");
+        if (s > 0) parts.Add($"{s}s");
+        return string.Join(" ", parts);
     }
 
     public static string FormatTime(double seconds)
@@ -244,7 +402,7 @@ public static class TranscriptStore
     {
         var folder = AppSettings.OutputFolder;
         if (!Directory.Exists(folder)) return Array.Empty<string>();
-        try { return Directory.EnumerateFiles(folder, "*.transcript.jsonl").ToList(); }
+        try { return Directory.EnumerateFiles(Path.GetFullPath(folder), "*.transcript.jsonl").ToList(); }
         catch (IOException) { return Array.Empty<string>(); }
     }
 }

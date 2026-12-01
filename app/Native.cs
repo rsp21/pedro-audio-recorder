@@ -60,14 +60,33 @@ internal static class Native
 
     public static void UnregisterHotkey(IntPtr hwnd, int id) => UnregisterHotKey(hwnd, id);
 
-    public static ushort HotkeyFrom(Key key, ModifierKeys mods)
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct SHFILEOPSTRUCT
     {
-        int vk = KeyInterop.VirtualKeyFromKey(key);
-        byte f = 0;
-        if (mods.HasFlag(ModifierKeys.Control)) f |= HOTKEYF_CONTROL;
-        if (mods.HasFlag(ModifierKeys.Shift)) f |= HOTKEYF_SHIFT;
-        if (mods.HasFlag(ModifierKeys.Alt)) f |= HOTKEYF_ALT;
-        return (ushort)((f << 8) | (vk & 0xFF));
+        public IntPtr hwnd;
+        public uint wFunc;
+        public string pFrom;
+        public string? pTo;
+        public ushort fFlags;
+        public bool fAnyOperationsAborted;
+        public IntPtr hNameMappings;
+        public string? lpszProgressTitle;
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)] private static extern int SHFileOperationW(ref SHFILEOPSTRUCT op);
+
+    /// <summary>Moves files to the Recycle Bin without any shell prompts. Returns true on success.</summary>
+    public static bool MoveToRecycleBin(IEnumerable<string> paths)
+    {
+        const uint FO_DELETE = 3;
+        const ushort FOF_SILENT = 0x4, FOF_NOCONFIRMATION = 0x10, FOF_ALLOWUNDO = 0x40, FOF_NOERRORUI = 0x400;
+        var op = new SHFILEOPSTRUCT
+        {
+            wFunc = FO_DELETE,
+            pFrom = string.Join("\0", paths) + "\0\0",   // double-null-terminated list
+            fFlags = FOF_SILENT | FOF_NOCONFIRMATION | FOF_ALLOWUNDO | FOF_NOERRORUI,
+        };
+        return SHFileOperationW(ref op) == 0 && !op.fAnyOperationsAborted;
     }
 
     public static string HotkeyText(ushort hotkey)

@@ -1,105 +1,260 @@
-using System.Diagnostics;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Input;
+using System.Windows.Threading;
 
 namespace RSPAudioRecorder;
 
 public partial class SettingsWindow : Window
 {
-    private readonly IntPtr _mainHwnd;
-    private readonly int _hotkeyId;
-    private ushort _hotkey;
-
     public bool QuitRequested { get; private set; }
 
-    public SettingsWindow(IntPtr mainHwnd, int hotkeyId)
+    public SettingsWindow()
     {
         InitializeComponent();
-        _mainHwnd = mainHwnd;
-        _hotkeyId = hotkeyId;
+        // Never taller than the screen: the settings scroll and Save / Cancel stay visible.
+        var workArea = SystemParameters.WorkArea;
+        MaxHeight = workArea.Height - 24;
+        Loaded += (_, _) =>
+        {
+            if (Top + ActualHeight > workArea.Bottom - 8) Top = Math.Max(workArea.Top + 8, workArea.Bottom - 8 - ActualHeight);
+            if (Top < workArea.Top) Top = workArea.Top + 8;
+        };
         // Owned by the main window, so it stays out of the taskbar and Alt+Tab.
         SourceInitialized += (_, _) => Native.TintCaption(this, 0x00FFFFFF);
 
         FileNameBox.Text = AppSettings.FileName;
-        FolderHint.Text = "Recordings and transcripts are saved in " + AppSettings.OutputFolder + ".";
-        OpenAfterBox.IsChecked = AppSettings.OpenAfterSave;
-        TranscriptBox.IsChecked = AppSettings.LiveTranscript;
-        MicBox.IsChecked = AppSettings.RecordMic;
-        EngineCaptions.IsChecked = AppSettings.Engine == AppSettings.EngineLiveCaptions;
-        EngineWhisper.IsChecked = !EngineCaptions.IsChecked;
-        HideLcBox.IsChecked = AppSettings.HideLiveCaptions;
-        StartupBox.IsChecked = AppSettings.StartWithWindows;
-        _hotkey = AppSettings.Hotkey;
-        HotkeyBox.Text = Native.HotkeyText(_hotkey);
-        Loaded += (_, _) => { FileNameBox.Focus(); FileNameBox.SelectAll(); };
+        SpeechLanguagePicker.SelectedValue = AppSettings.SpeechLanguage;
+        SaveAudioBox.IsChecked = AppSettings.SaveAudio;
+        ShowFolder();
+        LoadMics(AppSettings.MicDeviceId);
+        // Devices come and go (AirPods, USB headsets): re-read the list each time it is opened.
+        MicPicker.DropDownOpened += (_, _) => LoadMics(SelectedMicId);
+
+        _meterTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(50), DispatcherPriority.Render, (_, _) => UpdateMeters(), Dispatcher);
+        Closed += (_, _) => { _meterTimer.Stop(); _probe.Dispose(); };
+
+        Action refresh = () => Dispatcher.BeginInvoke(ShowAccounts);
+        ChatGptAccount.Instance.Changed += refresh;
+        Closed += (_, _) => ChatGptAccount.Instance.Changed -= refresh;
+        ShowAccounts();
     }
+
+    // ------------------------------------------------------------------ ChatGPT
+    // Connected and disconnected in the RSP Supply extension's Settings (ApiServer); shown here.
+
+    private bool _loadingModels;
+
+    private void ShowAccounts()
+    {
+        var chat = ChatGptAccount.Instance;
+        ChatGptStatus.Text = chat.SignedIn
+            ? $"Connected as {(chat.Email.Length > 0 ? chat.Email : "your ChatGPT account")}"
+            : "Not connected. Sign in with ChatGPT in the RSP Supply extension (gear icon, Settings).";
+        _loadingModels = true;
+        ModelPicker.ItemsSource = chat.Models;
+        ModelPicker.SelectedItem = chat.Model;
+        ModelPicker.Visibility = chat.SignedIn && chat.Models.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        _loadingModels = false;
+    }
+
+    private void ModelPicker_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loadingModels || ModelPicker.SelectedItem is not string model) return;
+        if (model != ChatGptAccount.Instance.Model) ChatGptAccount.Instance.Model = model;
+    }
+
+    private sealed record MicChoice(string Id, string Label)
+    {
+        public override string ToString() => Label;   // what the dropdown shows
+    }
+
+    private string SelectedMicId => (MicPicker.SelectedItem as MicChoice)?.Id ?? "";
+
+    // ------------------------------------------------------------------ audio test
+
+    private readonly LevelProbe _probe = new();
+    private readonly DispatcherTimer _meterTimer;
+    private DateTime _testUntil;
+    private bool _micTest;
+    private double _micShown, _pcShown;
+
+    private void TestMic_Click(object sender, RoutedEventArgs e)
+    {
+        if (_micTest) { StopTest(); return; }
+        if (!StartProbe(TimeSpan.FromSeconds(20))) return;
+        _micTest = true;
+        TestMicButton.Content = "Stop test";
+        TestHint.Text = "Speak now: the blue bar should move. Stops by itself after 20 seconds.";
+    }
+
+    private void TestSound_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_probe.Running && !StartProbe(TimeSpan.FromSeconds(5))) return;
+        if (!_micTest) _testUntil = DateTime.Now.AddSeconds(5);
+        // Give the capture a moment to start before the chime plays.
+        Dispatcher.BeginInvoke(async () =>
+        {
+            await Task.Delay(400);
+            try { LevelProbe.PlayTestSound(); }
+            catch (Exception ex) { TestHint.Text = "The test sound could not play: " + ex.Message; return; }
+            TestHint.Text = "You should hear a chime, and the purple bar should move.";
+        });
+    }
+
+    private bool StartProbe(TimeSpan duration)
+    {
+        if (!_probe.Running || _probe.MicId != SelectedMicId)
+        {
+            var error = _probe.Start(SelectedMicId);
+            if (error != null) { TestHint.Text = error; return false; }
+        }
+        _testUntil = DateTime.Now + duration;
+        _meterTimer.Start();
+        return true;
+    }
+
+    private void StopTest()
+    {
+        _probe.Stop();
+        _meterTimer.Stop();
+        _micTest = false;
+        _micShown = _pcShown = 0;
+        MicFill.Width = PcFill.Width = 0;
+        TestMicButton.Content = "Test mic";
+        TestHint.Text = "";
+    }
+
+    private void UpdateMeters()
+    {
+        if (DateTime.Now > _testUntil || !_probe.Running) { StopTest(); return; }
+        var (pc, mic) = _probe.Levels;
+        // Fast attack, slow release, like a VU meter.
+        double m = LevelProbe.Meter(mic), p = LevelProbe.Meter(pc);
+        _micShown = m > _micShown ? m : _micShown * 0.88 + m * 0.12;
+        _pcShown = p > _pcShown ? p : _pcShown * 0.88 + p * 0.12;
+        MicFill.Width = MicTrack.ActualWidth * _micShown;
+        PcFill.Width = PcTrack.ActualWidth * _pcShown;
+    }
+
+    private void MicPicker_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        // Testing follows the picked microphone.
+        if (_loadingMics || MicPicker.SelectedItem == null) return;
+        if (_probe.Running && _probe.MicId != SelectedMicId)
+        {
+            var error = _probe.Start(SelectedMicId);
+            if (error != null) { TestHint.Text = error; StopTest(); }
+        }
+    }
+
+    /// <summary>"Windows default (…)" first, then every recording device connected now.</summary>
+    private void LoadMics(string saved)
+    {
+        var devices = Recorder.ListMics();
+        var def = devices.FirstOrDefault(d => d.IsDefault);
+        var choices = new List<MicChoice> { new("", def != null ? $"Windows default ({def.Name})" : "Windows default") };
+        choices.AddRange(devices.Select(d => new MicChoice(d.Id, d.Name)));
+        if (saved.Length > 0 && choices.All(c => c.Id != saved))
+            choices.Add(new MicChoice(saved, "Saved device (not connected)"));
+        _loadingMics = true;
+        MicPicker.ItemsSource = choices;
+        MicPicker.SelectedItem = choices.First(c => c.Id == saved || (saved.Length == 0 && c.Id == ""));
+        _loadingMics = false;
+    }
+
+    private bool _loadingMics;
 
     private void FileNameBox_TextChanged(object sender, TextChangedEventArgs e) =>
         FileNameHint.Visibility = FileNameBox.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
 
-    private void HotkeyBox_GotKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e) =>
-        HotkeyHint.Text = "Press the new shortcut now (it needs Ctrl or Alt).";
-
-    private void HotkeyBox_LostKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e) =>
-        HotkeyHint.Text = "Click the box and press a new key combination.";
-
-    private void HotkeyBox_PreviewKeyDown(object sender, KeyEventArgs e)
-    {
-        var key = e.Key == Key.System ? e.SystemKey : e.Key;
-        if (key is Key.Tab) return;                       // let Tab move focus
-        e.Handled = true;
-        if (key is Key.LeftCtrl or Key.RightCtrl or Key.LeftShift or Key.RightShift or Key.LeftAlt or Key.RightAlt
-            or Key.LWin or Key.RWin or Key.ImeProcessed or Key.DeadCharProcessed)
-            return;
-        var mods = Keyboard.Modifiers;
-        if (!mods.HasFlag(ModifierKeys.Control) && !mods.HasFlag(ModifierKeys.Alt))
-        {
-            HotkeyHint.Text = "Use Ctrl or Alt with the key, for example Ctrl + Shift + Space.";
-            return;
-        }
-        _hotkey = Native.HotkeyFrom(key, mods);
-        HotkeyBox.Text = Native.HotkeyText(_hotkey);
-        HotkeyHint.Text = "Click Save to use this shortcut.";
-    }
-
     private void Save_Click(object sender, RoutedEventArgs e)
     {
-        // Check the shortcut is free (the main window re-registers it after the dialog closes).
-        if (!Native.RegisterHotkey(_mainHwnd, _hotkeyId, _hotkey))
-        {
-            MessageBox.Show(this, "That shortcut is already used by another app. Choose a different one.",
-                            "Keyboard shortcut", MessageBoxButton.OK, MessageBoxImage.Warning);
-            HotkeyBox.Focus();
-            return;
-        }
-        Native.UnregisterHotkey(_mainHwnd, _hotkeyId);
+        if (!ApplyFolder()) return;
 
-        AppSettings.Hotkey = _hotkey;
         AppSettings.FileName = FileNameBox.Text.Trim();
-        AppSettings.OpenAfterSave = OpenAfterBox.IsChecked == true;
-        AppSettings.LiveTranscript = TranscriptBox.IsChecked == true;
-        AppSettings.RecordMic = MicBox.IsChecked == true;
-        AppSettings.HideLiveCaptions = HideLcBox.IsChecked == true;
-        AppSettings.Engine = EngineWhisper.IsChecked == true ? AppSettings.EngineWhisper : AppSettings.EngineLiveCaptions;
-        AppSettings.StartWithWindows = StartupBox.IsChecked == true;
+        AppSettings.SpeechLanguage = SpeechLanguagePicker.SelectedValue as string ?? "en-US";
+        AppSettings.SaveAudio = SaveAudioBox.IsChecked == true;
+        AppSettings.MicDeviceId = (MicPicker.SelectedItem as MicChoice)?.Id ?? "";
         DialogResult = true;
     }
 
-    private void Folder_Click(object sender, RoutedEventArgs e)
+    // ------------------------------------------------------------------ transcripts folder
+
+    private string _folder = AppSettings.CustomOutputFolder;   // "" = the default folder
+    private bool _recording;
+
+    /// <summary>Set by the main window: the folder can't change while a transcript is being written.</summary>
+    public bool Recording
     {
-        Directory.CreateDirectory(AppSettings.OutputFolder);
-        Process.Start(new ProcessStartInfo(AppSettings.OutputFolder) { UseShellExecute = true });
+        get => _recording;
+        set { _recording = value; ShowFolder(); }
+    }
+
+    private string ChosenFolder => _folder.Length > 0 ? _folder : AppSettings.DefaultOutputFolder;
+
+    private void ShowFolder()
+    {
+        FolderBox.Text = ChosenFolder;
+        FolderBox.ToolTip = ChosenFolder;
+        DefaultFolderLink.Visibility = _folder.Length > 0 && !_recording ? Visibility.Visible : Visibility.Collapsed;
+        ChangeFolderButton.IsEnabled = !_recording;
+        ChangeFolderButton.ToolTip = _recording ? "Stop the transcript in progress first" : "Choose where transcripts are saved";
+    }
+
+    private void ChangeFolder_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new Microsoft.Win32.OpenFolderDialog
+        {
+            Title = "Choose where transcripts are saved",
+            InitialDirectory = Directory.Exists(ChosenFolder) ? ChosenFolder : Environment.GetFolderPath(Environment.SpecialFolder.MyMusic),
+        };
+        if (dlg.ShowDialog(this) != true) return;
+        string picked = dlg.FolderName;
+        _folder = string.Equals(picked.TrimEnd('\\'), AppSettings.DefaultOutputFolder, StringComparison.OrdinalIgnoreCase) ? "" : picked;
+        ShowFolder();
+    }
+
+    private void DefaultFolder_Click(object sender, RoutedEventArgs e)
+    {
+        _folder = "";
+        ShowFolder();
+    }
+
+    /// <summary>Saves a changed folder, offering to move the existing transcripts. False: Save was cancelled.</summary>
+    private bool ApplyFolder()
+    {
+        string from = AppSettings.OutputFolder, to = ChosenFolder;
+        if (_recording || string.Equals(Path.GetFullPath(from).TrimEnd('\\'), Path.GetFullPath(to).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+            return true;
+        try { Directory.CreateDirectory(to); }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, "That folder can't be used: " + ex.Message, "Transcripts folder", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return false;
+        }
+        int count = AppSettings.CountTranscripts(from);
+        if (count > 0)
+        {
+            var answer = MessageBox.Show(this,
+                $"Move your {count} existing transcript{(count == 1 ? "" : "s")} (and any audio) to the new folder?\n\n" +
+                $"From: {from}\nTo: {to}\n\nNo: they stay where they are and won't show in the history.",
+                "Transcripts folder", MessageBoxButton.YesNoCancel, MessageBoxImage.Question);
+            if (answer == MessageBoxResult.Cancel) return false;
+            if (answer == MessageBoxResult.Yes)
+            {
+                var (_, skipped) = AppSettings.MoveTranscripts(from, to);
+                if (skipped > 0)
+                    MessageBox.Show(this, $"{skipped} file{(skipped == 1 ? "" : "s")} couldn't be moved (same name already there, or in use) and stayed in the old folder.",
+                                    "Transcripts folder", MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+        }
+        AppSettings.CustomOutputFolder = _folder;
+        return true;
     }
 
     private void Quit_Click(object sender, RoutedEventArgs e)
     {
-        if (Owner is MainWindow &&
-            MessageBox.Show(this, "Quit RSP Audio Recorder? A recording in progress is stopped and saved, and " +
-                                  Native.HotkeyText(AppSettings.Hotkey) + " stops working until you start it again.",
-                            "Quit", MessageBoxButton.OKCancel, MessageBoxImage.Question) != MessageBoxResult.OK)
-            return;
         QuitRequested = true;
         DialogResult = false;
     }
