@@ -29,7 +29,7 @@ public sealed record Segment(double Start, double End, string Text, string? Sour
 
 /// <summary>
 /// One recording's transcript: &lt;name&gt;.transcript.jsonl (append-only, written by
-/// live_transcriber.py) plus &lt;name&gt;.live.json while the recording is running.
+/// the Windows speech worker) plus &lt;name&gt;.live.json while the recording is running.
 /// </summary>
 public sealed class Session : INotifyPropertyChanged
 {

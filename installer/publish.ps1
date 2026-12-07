@@ -16,18 +16,24 @@ if ($LASTEXITCODE -ne 0) { throw 'Publishing the app failed.' }
 dotnet publish (Join-Path $Root 'launcher\RSPTranscriberLauncher.csproj') -c Release -r win-x64 --self-contained true -o $App -nologo -v q
 if ($LASTEXITCODE -ne 0) { throw 'Publishing the launcher failed.' }
 Copy-Item (Join-Path $Root 'build\pedro-audio-recorder-core.exe') $App
-foreach ($worker in 'live_transcriber.py', 'live_captions_worker.py') {
-    Copy-Item (Join-Path $Root "transcriber\$worker") $App
-}
 Get-ChildItem $App -Filter *.pdb | Remove-Item
 
 foreach ($f in 'install.ps1', 'Install RSP Supply Transcriber.cmd', 'Install silently (IT).cmd', 'Uninstall RSP Supply Transcriber.cmd', 'README.txt') {
     Copy-Item (Join-Path $PSScriptRoot $f) $Stage
 }
-$version = (Get-Item (Join-Path $App 'RSP Supply Transcriber.exe')).LastWriteTime.ToString('yyyy-MM-dd HH:mm')
-Set-Content -Path (Join-Path $Stage 'version.txt') -Value "RSP Supply Transcriber package built $version" -Encoding ascii
+$binary = Get-Item (Join-Path $App 'RSP Supply Transcriber.dll')
+$version = ($binary.VersionInfo.ProductVersion -split '\+', 2)[0]
+$built = $binary.LastWriteTime.ToString('yyyy-MM-dd HH:mm')
+Set-Content -Path (Join-Path $Stage 'version.txt') -Value @(
+    "RSP Supply Transcriber $version built $built",
+    "Installer packaged $(Get-Date -Format 'yyyy-MM-dd HH:mm')"
+) -Encoding ascii
 
 New-Item -ItemType Directory -Force -Path $Share | Out-Null
 & robocopy $Stage $Share /E /R:3 /W:2 /NFL /NDL /NJH /NJS /NP | Out-Null
 if ($LASTEXITCODE -ge 8) { throw "Copying to $Share failed (robocopy $LASTEXITCODE)." }
-Write-Host "Package published to $Share ($version)"
+foreach ($oldWorker in 'live_transcriber.py', 'live_captions_worker.py') {
+    $oldPath = Join-Path (Join-Path $Share 'app') $oldWorker
+    if (Test-Path -LiteralPath $oldPath) { Remove-Item -LiteralPath $oldPath }
+}
+Write-Host "Package published to $Share ($version, built $built)"

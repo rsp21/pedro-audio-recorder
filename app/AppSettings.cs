@@ -1,4 +1,5 @@
 using System.IO;
+using System.Text.Json;
 using Microsoft.Win32;
 
 namespace RSPAudioRecorder;
@@ -18,12 +19,14 @@ internal static class AppSettings
     public static bool OpenAfterSave { get => Get("OpenAfterSave", 1) != 0; set => Set("OpenAfterSave", value ? 1 : 0); }
     public static bool ShowTranscript { get => Get("ShowTranscript", 1) != 0; set => Set("ShowTranscript", value ? 1 : 0); }
     public static string FileName { get; set; } = "";   // per session, like before
+    public const string DefaultSpeechLanguage = "en-US";
+
     public static string SpeechLanguage
     {
         get
         {
             var language = GetString("SpeechLanguage");
-            return language is "es-MX" or "zh-CN" ? language : "en-US";
+            return language is "es-MX" or "zh-CN" ? language : DefaultSpeechLanguage;
         }
         set => SetString("SpeechLanguage", value);
     }
@@ -129,15 +132,6 @@ internal static class AppSettings
     {
         try { return Directory.Exists(folder) ? Directory.EnumerateFiles(folder, "*.transcript.jsonl").Count() : 0; }
         catch { return 0; }
-    }
-
-    public static string? PythonPathOverride
-    {
-        get
-        {
-            using var k = Registry.CurrentUser.OpenSubKey(Key);
-            return k?.GetValue("PythonPath") as string;
-        }
     }
 
     /// <summary>Always starts with Windows (no opt-out: calls need it running); every start points the entry at this exe.</summary>
@@ -376,6 +370,47 @@ internal static class AppSettings
     {
         get => GetString("LastAgentName") ?? "";
         set { using var k = Registry.CurrentUser.CreateSubKey(Key); k.SetValue("LastAgentName", value ?? "", RegistryValueKind.String); }
+    }
+
+    public static string ZoomNameFallback
+    {
+        get => GetString("ZoomNameFallback") ?? "";
+        set { using var k = Registry.CurrentUser.CreateSubKey(Key); k.SetValue("ZoomNameFallback", value, RegistryValueKind.String); }
+    }
+
+    // Null means the current extension has yet to send a profile. An empty name means
+    // it has reported a signed-in Zoom account whose display name is still unavailable.
+    public static string? ZoomProfileName => GetString("ZoomProfileName");
+
+    public static string ZoomAgentName
+    {
+        get
+        {
+            string? profile = ZoomProfileName;
+            if (profile is { Length: > 0 }) return profile;
+            string fallback = ZoomNameFallback.Trim();
+            return fallback.Length > 0 ? fallback : profile == null ? LastZoomCallName : "";
+        }
+    }
+
+    public static string LastZoomCallName
+    {
+        get
+        {
+            if (LastAgentName.Trim() is { Length: > 0 } name) return name;
+            string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "RSP-Audio-Recorder", "call-info.json");
+            try
+            {
+                using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var doc = JsonDocument.Parse(stream);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                    doc.RootElement.TryGetProperty("agent", out var agent) && agent.ValueKind == JsonValueKind.String)
+                    return agent.GetString()?.Trim() ?? "";
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException) { }
+            return "";
+        }
     }
 
     public static string? GetString(string name)

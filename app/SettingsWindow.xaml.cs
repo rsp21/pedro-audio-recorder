@@ -1,4 +1,7 @@
+using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
+using System.Reflection;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Threading;
@@ -12,18 +15,21 @@ public partial class SettingsWindow : Window
     public SettingsWindow()
     {
         InitializeComponent();
-        // Never taller than the screen: the settings scroll and Save / Cancel stay visible.
-        var workArea = SystemParameters.WorkArea;
-        MaxHeight = workArea.Height - 24;
-        Loaded += (_, _) =>
-        {
-            if (Top + ActualHeight > workArea.Bottom - 8) Top = Math.Max(workArea.Top + 8, workArea.Bottom - 8 - ActualHeight);
-            if (Top < workArea.Top) Top = workArea.Top + 8;
-        };
+        // Fit the initial window to the screen. The body scrolls when the window is resized.
+        Height = Math.Min(Height, Math.Max(MinHeight, SystemParameters.WorkArea.Height - 24));
         // Owned by the main window, so it stays out of the taskbar and Alt+Tab.
         SourceInitialized += (_, _) => Native.TintCaption(this, 0x00FFFFFF);
 
         FileNameBox.Text = AppSettings.FileName;
+        var assembly = typeof(SettingsWindow).Assembly;
+        string? version = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+        AboutVersion.Text = $"RSP Supply Transcriber {version?.Split('+')[0] ?? assembly.GetName().Version?.ToString(3)}";
+        ZoomNameBox.Text = AppSettings.ZoomNameFallback;
+        ShowZoomProfile();
+        var zoomTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        zoomTimer.Tick += (_, _) => ShowZoomProfile();
+        Loaded += (_, _) => zoomTimer.Start();
+        Closed += (_, _) => zoomTimer.Stop();
         SpeechLanguagePicker.SelectedValue = AppSettings.SpeechLanguage;
         SaveAudioBox.IsChecked = AppSettings.SaveAudio;
         ShowFolder();
@@ -62,6 +68,30 @@ public partial class SettingsWindow : Window
     {
         if (_loadingModels || ModelPicker.SelectedItem is not string model) return;
         if (model != ChatGptAccount.Instance.Model) ChatGptAccount.Instance.Model = model;
+    }
+
+    private void ZoomSignIn_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo("https://app.zoom.us/wc/home") { UseShellExecute = true });
+        }
+        catch (Exception error) when (error is Win32Exception or InvalidOperationException)
+        {
+            ZoomSignInHint.Text = "Open app.zoom.us in the browser with the RSP Supply extension to sign in.";
+        }
+    }
+
+    private void ShowZoomProfile()
+    {
+        string? profile = AppSettings.ZoomProfileName;
+        ZoomNameStatus.Text = profile switch
+        {
+            { Length: > 0 } => $"Connected as {profile}",
+            "" => "Zoom is connected. Your display name is still unavailable.",
+            _ when AppSettings.LastZoomCallName is { Length: > 0 } last => $"Last linked Zoom call: {last}",
+            _ => "Your name will appear after the extension shares your Zoom profile or starts a linked call.",
+        };
     }
 
     private sealed record MicChoice(string Id, string Label)
@@ -173,7 +203,8 @@ public partial class SettingsWindow : Window
         if (!ApplyFolder()) return;
 
         AppSettings.FileName = FileNameBox.Text.Trim();
-        AppSettings.SpeechLanguage = SpeechLanguagePicker.SelectedValue as string ?? "en-US";
+        AppSettings.ZoomNameFallback = ZoomNameBox.Text.Trim();
+        AppSettings.SpeechLanguage = SpeechLanguagePicker.SelectedValue as string ?? AppSettings.DefaultSpeechLanguage;
         AppSettings.SaveAudio = SaveAudioBox.IsChecked == true;
         AppSettings.MicDeviceId = (MicPicker.SelectedItem as MicChoice)?.Id ?? "";
         DialogResult = true;

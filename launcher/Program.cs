@@ -13,6 +13,7 @@ using System.Text.Json.Nodes;
 //   {"action":"call-end"}    the call ended: stop listening and save (window stays open)
 //   {"action":"call-info","agent","customer","number","callTime"}  names for the call's transcript (agent =
 //                            microphone, customer = PC audio); also accepted with call-start
+//   {"action":"zoom-profile","agent":"..."}         signed-in Zoom display name from the extension
 //   {"action":"email","to","toName","customerName","agent","number","callTime","transcript"}
 //                            Post Call's "Send email": the Transcriber writes the follow-up email from the
 //                            call's transcript on the agent's ChatGPT plan and saves it to Outlook Drafts
@@ -61,6 +62,19 @@ if (!File.Exists(appPath))
 else if (action == "ping")
 {
     reply = new { ok = true, installed = true };
+}
+else if (action == "zoom-profile" && OperatingSystem.IsWindows())
+{
+    try
+    {
+        using var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(@"Software\RSP\AudioRecorder");
+        key.SetValue("ZoomProfileName", agent, Microsoft.Win32.RegistryValueKind.String);
+        reply = new { ok = true };
+    }
+    catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or System.Security.SecurityException)
+    {
+        reply = new { ok = false, error = "Could not save the Zoom display name." };
+    }
 }
 else if (action == "open")
 {

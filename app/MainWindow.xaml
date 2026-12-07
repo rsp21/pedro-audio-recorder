@@ -57,20 +57,17 @@
       </StackPanel>
     </DataTemplate>
 
-    <!-- "Suggest" pill: AI help on the agent's ChatGPT plan -->
+    <!-- Suggest action -->
     <Style x:Key="SuggestButtonStyle" TargetType="Button">
       <Setter Property="Cursor" Value="Hand"/>
-      <Setter Property="Focusable" Value="False"/>
+      <Setter Property="Width" Value="30"/>
+      <Setter Property="Height" Value="28"/>
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="Button">
-            <Border x:Name="B" CornerRadius="14" Padding="10,4,12,5" Background="{StaticResource AccentSoft}">
-              <StackPanel Orientation="Horizontal">
-                <TextBlock Text="&#xE82F;" FontFamily="{StaticResource Icons}" FontSize="12" Foreground="{StaticResource Accent}"
-                           VerticalAlignment="Center"/>
-                <TextBlock Text="Suggest" Margin="6,0,0,0" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource Accent}"
-                           VerticalAlignment="Center"/>
-              </StackPanel>
+            <Border x:Name="B" CornerRadius="14" Background="{StaticResource AccentSoft}">
+              <TextBlock Text="&#xE82F;" FontFamily="{StaticResource Icons}" FontSize="14" Foreground="{StaticResource Accent}"
+                         HorizontalAlignment="Center" VerticalAlignment="Center"/>
             </Border>
             <ControlTemplate.Triggers>
               <Trigger Property="IsMouseOver" Value="True">
@@ -115,6 +112,10 @@
         <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="8,0,0,0">
           <Button x:Name="SidebarToggle" Style="{StaticResource ToolButton}" WindowChrome.IsHitTestVisibleInChrome="True"
                   Click="SidebarToggle_Click" ToolTip="Hide history (Ctrl+B)" Content="&#xE700;" Margin="0"/>
+          <Button x:Name="InsightsToggle" Style="{StaticResource ToolButton}" WindowChrome.IsHitTestVisibleInChrome="True"
+                  Click="InsightsToggle_Click" ToolTip="Show live notes" Content="Notes" Width="54"
+                  FontFamily="{StaticResource UiFont}" FontSize="12"
+                  AutomationProperties.Name="Live notes" Visibility="Collapsed"/>
         </StackPanel>
 
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,8,0">
@@ -150,10 +151,11 @@
       <Grid.ColumnDefinitions>
         <ColumnDefinition x:Name="SidebarColumn" Width="280"/>
         <ColumnDefinition Width="*"/>
+        <ColumnDefinition x:Name="InsightsColumn" Width="0"/>
       </Grid.ColumnDefinitions>
 
       <!-- Dims the transcript while the history floats over it (narrow windows) -->
-      <Border x:Name="Scrim" Grid.ColumnSpan="2" Background="#33111827" Visibility="Collapsed" Panel.ZIndex="9"
+      <Border x:Name="Scrim" Grid.ColumnSpan="3" Background="#33111827" Visibility="Collapsed" Panel.ZIndex="9"
               MouseLeftButtonDown="Scrim_MouseLeftButtonDown"/>
 
       <!-- History sidebar: docked in wide windows, floating over the transcript in narrow ones -->
@@ -222,7 +224,7 @@
           <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
-        <Grid x:Name="Header" Margin="22,14,14,0">
+        <Grid x:Name="Header" Margin="22,14,14,5">
           <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
@@ -252,6 +254,7 @@
 
           <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
             <Button x:Name="SuggestButton" Style="{StaticResource SuggestButtonStyle}" Click="Suggest_Click" Margin="0,0,6,0"
+                    AutomationProperties.Name="Suggest"
                     ToolTip="Suggest what to say or ask next (uses your ChatGPT plan)" VerticalAlignment="Center"/>
             <Button x:Name="CopyButton" Style="{StaticResource ToolButton}" Click="Copy_Click" ToolTip="Copy transcript" Content="&#xE8C8;"/>
           </StackPanel>
@@ -345,6 +348,40 @@
           </Grid>
         </Border>
       </Grid>
+      <Border x:Name="InsightsPanel" Grid.Column="2" Visibility="Collapsed"
+              Background="{StaticResource Sidebar}" BorderBrush="{StaticResource Line}" BorderThickness="1,0,0,0">
+        <DockPanel>
+          <Border DockPanel.Dock="Top" BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Padding="16,10,8,10">
+            <DockPanel>
+              <Button DockPanel.Dock="Right" Style="{StaticResource ToolButton}" Width="28" Height="26" FontSize="10"
+                      Content="&#xE711;" Click="InsightsToggle_Click" ToolTip="Hide live notes"
+                      AutomationProperties.Name="Hide live notes"/>
+              <TextBlock Text="Live notes" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center"/>
+            </DockPanel>
+          </Border>
+          <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+            <StackPanel Margin="16,14,16,18">
+              <TextBlock x:Name="InsightsStatus" Foreground="{StaticResource Muted}" FontSize="12"
+                         Margin="0,0,0,12" TextWrapping="Wrap" Visibility="Collapsed"/>
+              <TextBlock Text="Summary" FontWeight="SemiBold" Margin="0,0,0,6"/>
+              <StackPanel x:Name="SummaryText" TextElement.Foreground="{StaticResource TextBody}"/>
+              <Border Height="1" Background="{StaticResource Line}" Margin="0,16,0,14"/>
+              <TextBlock Text="Action items" FontWeight="SemiBold" Margin="0,0,0,6"/>
+              <TextBlock x:Name="EmptyActionsText" Text="No action items yet." Foreground="{StaticResource Muted}" TextWrapping="Wrap"/>
+              <ItemsControl x:Name="ActionItemsList">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate>
+                    <DockPanel LastChildFill="True" Margin="0,0,0,7">
+                      <TextBlock DockPanel.Dock="Left" Text="•" Foreground="{StaticResource Accent}" Margin="0,0,8,0"/>
+                      <TextBlock Text="{Binding}" Foreground="{StaticResource TextBody}" TextWrapping="Wrap" LineHeight="19"/>
+                    </DockPanel>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </StackPanel>
+          </ScrollViewer>
+        </DockPanel>
+      </Border>
     </Grid>
   </Grid>
 </Window>

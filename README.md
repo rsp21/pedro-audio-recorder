@@ -43,12 +43,11 @@ Build everything with `build_gui.bat`. It builds the C++ capture core (`--no-wav
 
 `installer\publish.ps1` builds a self-contained package (no .NET runtime needed) and publishes it to
 `S:\browser-extensions\RSP Supply Transcriber Setup` (`\\172.17.0.56\RSPShared\...`). The agent runs
-**Install RSP Supply Transcriber.cmd** from there. It needs no admin rights, and running it again updates
+**Install RSP Supply Transcriber.cmd** from there. Running it again updates
 the Transcriber. The installer:
 - copies the app to `%LOCALAPPDATA%\Programs\RSP Supply Transcriber`;
-- uses Python 3.10-3.13 if present, else installs Python 3.13 for the user (python.org, signature
-  checked), and creates `%LOCALAPPDATA%\RSP Supply Transcriber\python-env` with NumPy (registry
-  `PythonPath`);
+- verifies the Windows caption backend and the Windows user’s English (US) V10 speech pack;
+- opens Windows Live Captions to obtain a missing V10 pack during visible setup. IT can provide the original signed x64 MSIX for unattended setup;
 - creates Desktop / Start menu shortcuts and starts the app.
 
 The app always starts with Windows (no opt-out) and links itself to the RSP Supply extension.
@@ -62,13 +61,12 @@ The app feeds PC audio and microphone audio to separate instances of the selecte
 - **Microphone** is always included. **Settings → Microphone** selects the input. **Windows default** uses the default communications device. **Test mic** and **Play test sound** show levels for both sources.
 - **Audio file:** off by default. With **Settings → Save an audio recording**, the mix of both sources is also kept as `<name>.wav`, timed by the clock so silence keeps its real length. The core takes `--no-wav` to skip it.
 - **Settings → Transcription language** selects English (United States), Spanish (Mexico), or Chinese (Simplified, Mainland China) for both sources in the next recording. Setup downloads missing Spanish and Chinese Windows packs on compatible Windows 11 builds. English uses V10 when Windows has it available for the signed-in user. Microsoft’s public x64 download contains V9. See [Microsoft’s speech pack downloads](https://support.microsoft.com/en-us/accessibility/windows/voice-access/troubleshooting-live-captions-or-voice-access-setup-issues).
-- Windows speech recognition is the only engine. There is no offline fallback: Whisper was removed on 2026-12-01 and must not be added back. Setup installs nothing when the Windows caption backend build is not one the app has verified, or when English (US) V10 is not available to the signed-in user. This excludes Windows 10 and newer Windows 11 backend builds until they are verified.
+- Windows speech recognition runs in a dedicated process using the Transcriber executable. Setup requires a verified x64 Windows 11 caption backend and English (US) V10 for the signed-in user.
 
-- **Python:** uses the installer’s environment or falls back to `%USERPROFILE%\RSP-Transcript\.venv`. Set `RSP_PYTHON` or the registry value `HKCU\Software\RSP\AudioRecorder\PythonPath` to use another interpreter.
-- **Files:** each recording gets `<name>.transcript.jsonl` (the saved transcript, one line per segment, with its source) next to its `.wav`, in the transcripts folder. By default that is `RSP Supply Transcriber` in each Windows user's own Music folder (for example `C:\Users\<name>\Music\RSP Supply Transcriber`). **Settings → Transcripts folder → Change…** picks another folder and offers to move the existing transcripts there; **Use the default folder** goes back. Older versions saved in `Music\Audio Recorder`; that folder is moved on first start. While it is recording there is also a temporary `<name>.live.json`. The format is described at the top of `transcriber/live_transcriber.py`.
+- **Files:** each recording gets `<name>.transcript.jsonl` (the saved transcript, one line per segment, with its source) next to its `.wav`, in the transcripts folder. By default that is `RSP Supply Transcriber` in each Windows user's own Music folder (for example `C:\Users\<name>\Music\RSP Supply Transcriber`). **Settings → Transcripts folder → Change…** picks another folder and offers to move the existing transcripts there; **Use the default folder** goes back. Older versions saved in `Music\Audio Recorder`; that folder is moved on first start. While it is recording there is also a temporary `<name>.live.json`.
 - **Transcript view:** recordings are grouped by day, with search across all of them. PC audio messages sit on the left and microphone messages sit on the right. **Copy transcript** includes each message’s start time and source, for example `[00:04] Microphone: …`.
 - **Clear and delete** (right-click a card in the history): **Clear transcript** empties that transcript's text and keeps any audio. It appends a `{"type":"clear"}` line to the `.transcript.jsonl`, and everything before that line is ignored, so it also works on a live recording. **Delete** and **Delete all history…** move the recording's `.wav` and transcript files to the Recycle Bin. A recording in progress can't be deleted.
 - **Automatic cleanup:** a transcript that finishes with no speech is discarded (to the Recycle Bin) unless it was emptied with Clear transcript. The history keeps the **20** newest transcripts; when a new one goes past that, the oldest go to the Recycle Bin with any audio.
-- **Logs** are in `%LOCALAPPDATA%\RSP-Audio-Recorder\transcriber.log` and `app.log`.
+- **Logs** are in `%LOCALAPPDATA%\RSP-Audio-Recorder\app.log`.
 
 If you use speakers instead of a headset, the microphone also picks up the PC audio. Those lines then appear twice, once labelled Microphone and once labelled PC audio.

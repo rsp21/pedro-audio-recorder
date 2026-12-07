@@ -84,8 +84,9 @@ public static class CallAssist
         return sb.ToString().Trim();
     }
 
-    public static string TranscriptText(Session s, bool includePending)
+    public static string TranscriptText(Session s, bool includePending, bool decodeSpelling = true, string? microphoneName = null)
     {
+        string Label(string? source) => source == Sources.Mic && microphoneName != null ? microphoneName : s.LabelFor(source);
         var sb = new StringBuilder();
         string? source = null;
         foreach (var seg in s.Segments.OrderBy(g => g.Start))
@@ -93,16 +94,17 @@ public static class CallAssist
             if (seg.Source != source)
             {
                 if (sb.Length > 0) sb.AppendLine();
-                string label = s.LabelFor(seg.Source);
+                string label = Label(seg.Source);
                 sb.Append('[').Append(Session.FormatTime(seg.Start)).Append("] ")
                   .Append(label.Length > 0 ? label : "Speaker").Append(": ");
                 source = seg.Source;
             }
-            sb.Append(DecodeSpelling(seg.Text.Trim())).Append(' ');
+            string text = seg.Text.Trim();
+            sb.Append(decodeSpelling ? DecodeSpelling(text) : text).Append(' ');
         }
         if (includePending && s.IsLive)
             foreach (var (src, text) in s.Partials.Where(p => p.Value.Length > 0))
-                sb.AppendLine().Append("(speaking now) ").Append(s.LabelFor(src) is { Length: > 0 } l ? l : "Speaker").Append(": ").Append(text);
+                sb.AppendLine().Append("(speaking now) ").Append(Label(src) is { Length: > 0 } l ? l : "Speaker").Append(": ").Append(text);
         string all = sb.ToString().Trim();
         return all.Length > MaxTranscriptChars ? "…" + all[^MaxTranscriptChars..] : all;
     }

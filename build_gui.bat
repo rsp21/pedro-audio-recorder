@@ -13,9 +13,6 @@ cl /nologo /std:c++20 /EHsc /O2 /Iinclude /c src\audio_core.cpp /Fo:build\audio_
 cl /nologo /std:c++20 /EHsc /O2 /Iinclude /c src\main_windows.cpp /Fo:build\main_windows.obj
 link /nologo /SUBSYSTEM:CONSOLE build\main_windows.obj build\audio_core.obj ole32.lib avrt.lib mmdevapi.lib /OUT:build\pedro-audio-recorder-core.exe
 
-rem Live transcription worker (Python, Windows speech recognition) next to the exe.
-copy /y transcriber\live_transcriber.py build\live_transcriber.py >nul
-
 rem The app (WPF): recorder + live transcript + history in one window.
 dotnet build app\RSPAudioRecorder.csproj -c Release -o build -nologo -v q
 

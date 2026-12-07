@@ -5,8 +5,7 @@ using System.Runtime.InteropServices;
 namespace RSPAudioRecorder;
 
 /// <summary>
-/// Drives pedro-audio-recorder-core.exe (capture + mix) and live_transcriber.py
-/// (selected speech engine) through named events and a shared level buffer.
+/// Drives the capture core and Windows speech worker through named events and a shared level buffer.
 /// </summary>
 internal sealed class Recorder
 {
@@ -247,26 +246,6 @@ internal sealed class Recorder
 
     // ------------------------------------------------------------------ transcriber
 
-    /// <summary>RSP_PYTHON, else the PythonPath setting, else the RSP-Transcript virtual environment.</summary>
-    public static string? PythonPath()
-    {
-        foreach (var candidate in new[]
-                 {
-                     Environment.GetEnvironmentVariable("RSP_PYTHON"),
-                     AppSettings.PythonPathOverride,
-                     Path.Combine(Environment.GetEnvironmentVariable("USERPROFILE") ?? "", "RSP-Transcript", ".venv", "Scripts", "python.exe"),
-                 })
-            if (!string.IsNullOrEmpty(candidate) && File.Exists(candidate)) return candidate;
-        return null;
-    }
-
-    private static string? ScriptPath()
-    {
-        foreach (var p in new[] { Path.Combine(Dir, "live_transcriber.py"), Path.Combine(Dir, "..", "transcriber", "live_transcriber.py") })
-            if (File.Exists(p)) return Path.GetFullPath(p);
-        return null;
-    }
-
     private static void WaitForWindowsCaptions(Process? process)
     {
         if (process == null) return;
@@ -284,15 +263,13 @@ internal sealed class Recorder
 
     private static Process? StartTranscriber(string wav, string stopEvent, string pauseEvent)
     {
-        string? py = PythonPath(), script = ScriptPath();
-        if (py == null || script == null) return null;
+        string executable = Path.Combine(Dir, "RSP Supply Transcriber.exe");
+        if (!File.Exists(executable)) return null;
         try
         {
-            var start = new ProcessStartInfo(py) { UseShellExecute = false, CreateNoWindow = true };
-            // Windows speech recognition is the only engine (Whisper was removed 2026-12-01).
-            foreach (var arg in new[] { "-I", script, "--wav", wav, "--stop-event", stopEvent,
-                         "--parent-pid", Id, "--engine", "windows-live-captions", "--pause-event", pauseEvent,
-                         "--include-mic", "--locale", AppSettings.SpeechLanguage })
+            var start = new ProcessStartInfo(executable) { UseShellExecute = false, CreateNoWindow = true };
+            foreach (var arg in new[] { "--speech-worker", "--wav", wav, "--stop-event", stopEvent,
+                         "--parent-pid", Id, "--pause-event", pauseEvent, "--locale", AppSettings.SpeechLanguage })
                 start.ArgumentList.Add(arg);
             var p = Process.Start(start);
             if (p != null) { try { p.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { } }

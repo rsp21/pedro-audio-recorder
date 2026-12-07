@@ -5,16 +5,13 @@
     <UseWPF>true</UseWPF>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
+    <StartupObject>RSPAudioRecorder.DesktopEntryPoint</StartupObject>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <AssemblyName>RSP Supply Transcriber</AssemblyName>
     <RootNamespace>RSPAudioRecorder</RootNamespace>
     <ApplicationIcon>..\assets\rsp-audio-recorder.ico</ApplicationIcon>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <Product>RSP Supply Transcriber</Product>
+    <Version>1.0.1</Version>
   </PropertyGroup>
-  <ItemGroup>
-    <None Include="..\transcriber\live_transcriber.py" Link="live_transcriber.py"
-          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
-    <None Include="..\transcriber\live_captions_worker.py" Link="live_captions_worker.py"
-          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
-  </ItemGroup>
 </Project>

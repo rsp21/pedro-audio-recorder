@@ -189,6 +189,7 @@ public partial class MainWindow : Window
     {
         if (_quitting) return;
         _quitting = true;
+        _notesRequest?.Cancel();
         SaveAndStop();
         CloseAudio();
         Native.UnregisterHotkey(_hwnd, HotkeyId);
@@ -399,6 +400,7 @@ public partial class MainWindow : Window
             if (_renaming) EndRename(save: false);
             else if (typing && SearchBox.Text.Length > 0) SearchBox.Text = "";
             else if (_narrow && _overlayOpen) SetOverlay(false);
+            else if (_notesOverlayVisible) InsightsToggle_Click(this, e);
             else { PauseAudio(); Hide(); }
             e.Handled = true;
         }
@@ -448,6 +450,7 @@ public partial class MainWindow : Window
         Sidebar.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
         Scrim.Visibility = overlay && visible ? Visibility.Visible : Visibility.Collapsed;
         SidebarToggle.ToolTip = visible ? "Hide history (Ctrl+B)" : "Show history (Ctrl+B)";
+        LayoutLiveNotes();
     }
 
     private void OnSizeChanged(object sender, SizeChangedEventArgs e)
@@ -480,10 +483,13 @@ public partial class MainWindow : Window
     {
         var error = _recorder.Start(AppSettings.FileName, AppSettings.SaveAudio);
         if (error != null) { SetMessage(error); return; }
+        _notesRequest?.Cancel();
+        _notesRequest = null;
+        _notesSession = null;
         Select(null);
         SetMessage(_recorder.TranscriberRunning
             ? ""
-            : "Windows V10 transcription could not start. Check the Python installation.");
+            : "Windows speech recognition could not start. Check the Transcriber installation.");
         _follow = true;
         if (_recorder.Output is { } output) _finishing.Add(Path.ChangeExtension(output, null));
         Rescan();
@@ -636,13 +642,18 @@ public partial class MainWindow : Window
             var s = _byPath[gone];
             _byPath.Remove(gone);
             _sessions.Remove(s);
+            ForgetLiveNotes(s);
+            if (_notesSession == s) _notesSession = null;
             if (s == _current) Select(null);
         }
         foreach (var s in _sessions.Where(s => !s.Done && s != _current))
             s.Refresh();
-        // The open transcript is normally refreshed by FastTick, which pauses while hidden.
-        if (_current != null && !_current.Done && _finishing.Contains(_current.Stem) && _current.Refresh() && IsVisible)
-            Render(full: false);
+        // FastTick refreshes the visible transcript. Keep reading it in the background for live notes.
+        if (_current != null && !_current.Done && (!IsVisible || _finishing.Contains(_current.Stem)))
+        {
+            bool changed = _current.Refresh();
+            if (changed && IsVisible) Render(full: false);
+        }
         DiscardSilentTranscripts();
         TrimHistory();
 
@@ -651,13 +662,18 @@ public partial class MainWindow : Window
             recording != _current)
             Select(recording);
         UpdateEmptyStates();
+        UpdateLiveNotes();
     }
 
     private void FastTick()
     {
         if (_current == null || !IsVisible) return;
         if (_current.Done && !_current.IsLive && _partials.Count == 0) return;
-        if (_current.Refresh()) Render(full: false);
+        if (_current.Refresh())
+        {
+            Render(full: false);
+            UpdateLiveNotes();
+        }
     }
 
     private bool Matches(Session s) =>
@@ -692,12 +708,14 @@ public partial class MainWindow : Window
         if (!string.Equals(_current?.Stem, s?.Stem, StringComparison.OrdinalIgnoreCase)) ClearSuggestion();
         _current = s;
         s?.Refresh();
+        LayoutLiveNotes();
+        ShowLiveNotes();
         Render(full: true);
     }
 
     // ================================================================== transcripts: rendering
 
-    private void Render(bool full)
+    private void Render(bool full, bool preserveScroll = false)
     {
         var s = _current;
         UpdateHeader();
@@ -720,7 +738,7 @@ public partial class MainWindow : Window
         if (!full && s.IsLive && s.PartialStarts.Any(p => s.Partials.TryGetValue(p.Key, out var t) && t.Length > 0
                                                        && p.Value < latestStart)) full = true;
 
-        bool atBottom = full ? s.IsLive || IsAtBottom() : IsAtBottom();
+        bool atBottom = IsAtBottom() || (full && !preserveScroll && s.IsLive);
         double offset = Doc.VerticalOffset;
         if (full)
         {
@@ -759,7 +777,7 @@ public partial class MainWindow : Window
         }
 
         if (atBottom) Doc.ScrollToEnd();
-        else if (full && _query.Length > 0) { Doc.ScrollToHome(); ScrollToFirstHit(); }
+        else if (full && !preserveScroll && _query.Length > 0) { Doc.ScrollToHome(); ScrollToFirstHit(); }
         else if (full) Doc.ScrollToVerticalOffset(offset);
         UpdateJumpLive();
     }
@@ -874,17 +892,41 @@ public partial class MainWindow : Window
     // starts a new block even if it is the same speaker as the block before.
     private bool _lastParaIsPartial;
 
-    /// <summary>Adds text, highlighting the current search term.</summary>
-    private void AddText(TextBlock p, string text)
+    private void AddText(TextBlock p, string text) => AddTranscriptInlines(p.Inlines, text);
+
+    private void AddTranscriptInlines(InlineCollection inlines, string text)
     {
-        if (_query.Length == 0) { p.Inlines.Add(new Run(text)); return; }
+        IEnumerable<string> confirmed = _current != null && _notes.TryGetValue(_current, out var state) ? state.Parts : [];
+        int start = 0;
+        foreach (var part in PartNumbersInText.Find(text, confirmed))
+        {
+            AddSearchableText(inlines, text[start..part.Start]);
+            var link = new Hyperlink
+            {
+                NavigateUri = PartNumbersInText.SearchUri(part.Code),
+                ToolTip = $"Search RSP Supply for {part.Code}",
+                Foreground = AccentBrush,
+                TextDecorations = TextDecorations.Underline,
+            };
+            AddSearchableText(link.Inlines, text.Substring(part.Start, part.Length));
+            link.RequestNavigate += (_, args) => { args.Handled = true; OpenPartSearch(part.Code); };
+            inlines.Add(link);
+            start = part.Start + part.Length;
+        }
+        AddSearchableText(inlines, text[start..]);
+    }
+
+    private void AddSearchableText(InlineCollection inlines, string text)
+    {
+        if (text.Length == 0) return;
+        if (_query.Length == 0) { inlines.Add(new Run(text)); return; }
         int i = 0;
         while (i < text.Length)
         {
             int hit = text.IndexOf(_query, i, StringComparison.CurrentCultureIgnoreCase);
-            if (hit < 0) { p.Inlines.Add(new Run(text[i..])); break; }
-            if (hit > i) p.Inlines.Add(new Run(text[i..hit]));
-            p.Inlines.Add(new Run(text.Substring(hit, _query.Length)) { Background = HighlightBrush, Tag = "hit" });
+            if (hit < 0) { inlines.Add(new Run(text[i..])); break; }
+            if (hit > i) inlines.Add(new Run(text[i..hit]));
+            inlines.Add(new Run(text.Substring(hit, _query.Length)) { Background = HighlightBrush, Tag = "hit" });
             i = hit + _query.Length;
         }
     }
@@ -905,18 +947,19 @@ public partial class MainWindow : Window
     private void AddPartial(string? source, string text)
     {
         if (text.Length == 0) return;
-        var run = new Run(text) { Foreground = MutedBrush };
+        var preview = new Span { Foreground = MutedBrush };
         if (_lastPara != null && _lastParaSource == source)
         {
-            run.Text = " " + text;
-            _lastPara.Inlines.Add(run);
-            _partials.Add((_lastPara, run, null));
+            AddTranscriptInlines(preview.Inlines, " " + text);
+            _lastPara.Inlines.Add(preview);
+            _partials.Add((_lastPara, preview, null));
         }
         else
         {
             var (block, p) = NewRow(source);
-            p.Inlines.Add(run);
-            _partials.Add((p, run, block));
+            AddTranscriptInlines(preview.Inlines, text);
+            p.Inlines.Add(preview);
+            _partials.Add((p, preview, block));
             _lastPara = p;
             _lastParaSource = source;
             _lastParaIsPartial = true;
@@ -954,16 +997,8 @@ public partial class MainWindow : Window
         if (s == null) { JumpLive.Visibility = Visibility.Collapsed; return; }
 
         if (!_renaming) TitleText.Text = s.Title;
-        var parts = new List<string>();
-        if (s.CustomTitle != null) parts.Add(s.DateTitle);
-        var languages = new List<string>();
-        foreach (var code in s.Languages)
-        {
-            try { languages.Add(CultureInfo.GetCultureInfo(code).EnglishName); } catch (CultureNotFoundException) { }
-        }
-        if (languages.Count > 0) parts.Add(string.Join(", ", languages));
-        SubtitleText.Text = string.Join("   ·   ", parts);
-        SubtitleText.Visibility = parts.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        SubtitleText.Text = s.CustomTitle == null ? "" : s.DateTitle;
+        SubtitleText.Visibility = s.CustomTitle == null ? Visibility.Collapsed : Visibility.Visible;
 
         // No status pills (Live, Finishing): only a failure gets a label.
         if (!s.IsLive && s.Error != null) SetChip("Transcription failed", LiveBrush, GreySoftBrush);
@@ -999,9 +1034,12 @@ public partial class MainWindow : Window
         var first = Doc.Document.Blocks.OfType<BlockUIContainer>()
             .Select(b => (b.Child as Border)?.Child as TextBlock)
             .Where(tb => tb != null)
-            .FirstOrDefault(tb => tb!.Inlines.OfType<Run>().Any(run => Equals(run.Tag, "hit")));
+            .FirstOrDefault(tb => HasSearchHit(tb!.Inlines));
         if (first != null) Dispatcher.BeginInvoke(() => first.BringIntoView(), DispatcherPriority.Loaded);
     }
+
+    private static bool HasSearchHit(InlineCollection inlines) =>
+        inlines.Any(inline => Equals(inline.Tag, "hit") || inline is Span span && HasSearchHit(span.Inlines));
 
     private void UpdateEmptyStates()
     {
@@ -1268,6 +1306,7 @@ public partial class MainWindow : Window
                             MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
+        ForgetLiveNotes(s);
         Render(full: true);
     }
 

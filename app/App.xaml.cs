@@ -5,6 +5,27 @@ using System.Windows;
 
 namespace RSPAudioRecorder;
 
+internal static class DesktopEntryPoint
+{
+    [STAThread]
+    public static int Main(string[] args)
+    {
+        if (args.Length > 0 && args[0] == "--speech-worker")
+        {
+            int result = 1;
+            var worker = new Thread(() => result = WindowsSpeechWorker.Run(args[1..]));
+            worker.SetApartmentState(ApartmentState.MTA);
+            worker.Start();
+            worker.Join();
+            return result;
+        }
+
+        var app = new App();
+        app.InitializeComponent();
+        return app.Run();
+    }
+}
+
 /// <summary>
 /// One background instance. Arguments:
 ///   (none)         show the window
