@@ -19,6 +19,7 @@ internal sealed class Recorder
     private Process? _core;
     private Process? _windowsCaptionWorker;
     private string? _temporaryCaptionSources;
+    private Process? _diarizationWorker;
     private EventWaitHandle? _stop, _pause;
     private MemoryMappedFile? _levelsMap;
     private MemoryMappedViewAccessor? _levels;
@@ -46,15 +47,12 @@ internal sealed class Recorder
 
     /// <summary>Starts a recording. Returns an error message, or null.</summary>
     /// <param name="saveAudio">Keep the mixed recording as &lt;name&gt;.wav (otherwise transcript only).</param>
-    public string? Start(string fileName, bool saveAudio)
+    public string? Start(bool saveAudio)
     {
         if (_core != null) return null;
         var folder = AppSettings.OutputFolder;
         Directory.CreateDirectory(folder);
-        string name = string.IsNullOrWhiteSpace(fileName) || fileName == "(timestamp)"
-            ? $"audio-{DateTime.Now:yyyyMMdd-HHmmss}.wav" : fileName.Trim();
-        string output = name.IndexOfAny(new[] { '\\', '/' }) >= 0 ? name : Path.Combine(folder, name);
-        if (!Path.HasExtension(output)) output += ".wav";
+        string output = Path.Combine(folder, $"audio-{DateTime.Now:yyyyMMdd-HHmmss}.wav");
         output = NextRecordingPath(Path.GetFullPath(output));
 
         string stopName = $@"Local\RSPAudioStop_{Id}", pauseName = $@"Local\RSPAudioPause_{Id}";
@@ -106,9 +104,13 @@ internal sealed class Recorder
         Output = output;
         State = RecState.Recording;
         _clock.Restart();
-        _windowsCaptionWorker = StartTranscriber(output, stopName, pauseName);
+        bool diarizePcAudio = AppSettings.DiarizePcAudio && PcSpeakerDiarization.ModelsAvailable;
+        _windowsCaptionWorker = StartTranscriber(output, stopName, pauseName, diarizePcAudio);
         TranscriberRunning = _windowsCaptionWorker != null;
         _temporaryCaptionSources = Path.ChangeExtension(output, ".sources.wav");
+        if (diarizePcAudio && _core != null && _windowsCaptionWorker != null)
+            _diarizationWorker = PcSpeakerDiarization.TryStart(_temporaryCaptionSources,
+                Path.ChangeExtension(output, ".transcript.jsonl"), _core.Id, _windowsCaptionWorker.Id);
         return null;
     }
 
@@ -125,6 +127,7 @@ internal sealed class Recorder
     private static bool HasRecordingFiles(string path) =>
         File.Exists(path) || File.Exists(Path.ChangeExtension(path, ".transcript.jsonl")) ||
         File.Exists(Path.ChangeExtension(path, ".sources.wav")) || File.Exists(Path.ChangeExtension(path, ".speakers.json")) ||
+        File.Exists(Path.ChangeExtension(path, ".diarization.json")) ||
         File.Exists(Path.ChangeExtension(path, ".live.json")) || File.Exists(Path.ChangeExtension(path, ".live.json.tmp"));
 
     public void TogglePause()
@@ -196,11 +199,12 @@ internal sealed class Recorder
         _core = null;
         if (_temporaryCaptionSources is { } sources)
         {
-            try { File.Delete(sources); }
-            catch (IOException ex) { MainWindow.Log("Temporary caption audio cleanup failed: " + ex.Message); }
-            catch (UnauthorizedAccessException ex) { MainWindow.Log("Temporary caption audio cleanup failed: " + ex.Message); }
+            if (_diarizationWorker == null || _diarizationWorker.HasExited)
+                PcSpeakerDiarization.DeleteTemporaryAudio(sources);
             _temporaryCaptionSources = null;
         }
+        _diarizationWorker?.Dispose();
+        _diarizationWorker = null;
         _stop?.Dispose(); _stop = null;
         _pause?.Dispose(); _pause = null;
         _levels?.Dispose(); _levels = null;
@@ -261,7 +265,7 @@ internal sealed class Recorder
         catch (System.ComponentModel.Win32Exception) { }
     }
 
-    private static Process? StartTranscriber(string wav, string stopEvent, string pauseEvent)
+    private static Process? StartTranscriber(string wav, string stopEvent, string pauseEvent, bool shorterTurns)
     {
         string executable = Path.Combine(Dir, "RSP Supply Transcriber.exe");
         if (!File.Exists(executable)) return null;
@@ -271,6 +275,11 @@ internal sealed class Recorder
             foreach (var arg in new[] { "--speech-worker", "--wav", wav, "--stop-event", stopEvent,
                          "--parent-pid", Id, "--pause-event", pauseEvent, "--locale", AppSettings.SpeechLanguage })
                 start.ArgumentList.Add(arg);
+            if (shorterTurns)
+            {
+                start.ArgumentList.Add("--speaker-turns");
+                start.ArgumentList.Add("1");
+            }
             var p = Process.Start(start);
             if (p != null) { try { p.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { } }
             return p;

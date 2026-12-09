@@ -65,18 +65,21 @@ public static class CallAssist
     {
         var sb = new StringBuilder();
         string? source = null;
+        int speaker = 0;
         foreach (var seg in s.Segments.OrderBy(g => g.Start))
         {
             string text = DecodeSpelling(seg.Text.Trim());
             if (text.Length == 0) continue;
-            if (seg.Source != source)
+            int nextSpeaker = s.PcSpeaker(seg);
+            if (seg.Source != source || nextSpeaker != speaker)
             {
                 if (sb.Length > 0) sb.Append('\n');
-                string label = s.LabelFor(seg.Source);
+                string label = nextSpeaker > 0 ? Session.PcSpeakerLabel(nextSpeaker) : s.LabelFor(seg.Source);
                 if (label is "" or "Microphone") label = AppSettings.LastAgentName is { Length: > 0 } a ? a : "Agent";
                 if (label == "PC audio") label = "Customer";
                 sb.Append(label).Append(": ");
                 source = seg.Source;
+                speaker = nextSpeaker;
             }
             else sb.Append(' ');
             sb.Append(text);
@@ -89,15 +92,18 @@ public static class CallAssist
         string Label(string? source) => source == Sources.Mic && microphoneName != null ? microphoneName : s.LabelFor(source);
         var sb = new StringBuilder();
         string? source = null;
+        int speaker = 0;
         foreach (var seg in s.Segments.OrderBy(g => g.Start))
         {
-            if (seg.Source != source)
+            int nextSpeaker = s.PcSpeaker(seg);
+            if (seg.Source != source || nextSpeaker != speaker)
             {
                 if (sb.Length > 0) sb.AppendLine();
-                string label = Label(seg.Source);
+                string label = nextSpeaker > 0 ? Session.PcSpeakerLabel(nextSpeaker) : Label(seg.Source);
                 sb.Append('[').Append(Session.FormatTime(seg.Start)).Append("] ")
                   .Append(label.Length > 0 ? label : "Speaker").Append(": ");
                 source = seg.Source;
+                speaker = nextSpeaker;
             }
             string text = seg.Text.Trim();
             sb.Append(decodeSpelling ? DecodeSpelling(text) : text).Append(' ');

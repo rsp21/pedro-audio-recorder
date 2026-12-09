@@ -10,6 +10,9 @@ internal static class DesktopEntryPoint
     [STAThread]
     public static int Main(string[] args)
     {
+        if (args is ["--diarize-pc", var source, var transcript, var capture, var speech])
+            return PcSpeakerDiarization.Run(source, transcript, int.Parse(capture), int.Parse(speech));
+
         if (args.Length > 0 && args[0] == "--speech-worker")
         {
             int result = 1;

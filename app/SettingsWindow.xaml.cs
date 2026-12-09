@@ -1,9 +1,7 @@
-using System.ComponentModel;
-using System.Diagnostics;
-using System.IO;
 using System.Reflection;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Media;
 using System.Windows.Threading;
 
 namespace RSPAudioRecorder;
@@ -18,12 +16,15 @@ public partial class SettingsWindow : Window
         // Fit the initial window to the screen. The body scrolls when the window is resized.
         Height = Math.Min(Height, Math.Max(MinHeight, SystemParameters.WorkArea.Height - 24));
         // Owned by the main window, so it stays out of the taskbar and Alt+Tab.
-        SourceInitialized += (_, _) => Native.TintCaption(this, 0x00FFFFFF);
+        SourceInitialized += (_, _) =>
+        {
+            Native.RemoveMinimizeAndMaximize(this);
+            Native.TintCaption(this, 0x00FFFFFF);
+        };
 
-        FileNameBox.Text = AppSettings.FileName;
         var assembly = typeof(SettingsWindow).Assembly;
         string? version = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
-        AboutVersion.Text = $"RSP Supply Transcriber {version?.Split('+')[0] ?? assembly.GetName().Version?.ToString(3)}";
+        VersionText.Text = version?.Split('+')[0] ?? assembly.GetName().Version?.ToString(3);
         ZoomNameBox.Text = AppSettings.ZoomNameFallback;
         ShowZoomProfile();
         var zoomTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
@@ -32,7 +33,10 @@ public partial class SettingsWindow : Window
         Closed += (_, _) => zoomTimer.Stop();
         SpeechLanguagePicker.SelectedValue = AppSettings.SpeechLanguage;
         SaveAudioBox.IsChecked = AppSettings.SaveAudio;
-        ShowFolder();
+        DiarizePcAudioBox.IsEnabled = PcSpeakerDiarization.ModelsAvailable;
+        DiarizePcAudioBox.IsChecked = DiarizePcAudioBox.IsEnabled && AppSettings.DiarizePcAudio;
+        if (!DiarizePcAudioBox.IsEnabled)
+            DiarizationHint.Text = "The installer includes the models required for speaker separation.";
         LoadMics(AppSettings.MicDeviceId);
         // Devices come and go (AirPods, USB headsets): re-read the list each time it is opened.
         MicPicker.DropDownOpened += (_, _) => LoadMics(SelectedMicId);
@@ -56,7 +60,8 @@ public partial class SettingsWindow : Window
         var chat = ChatGptAccount.Instance;
         ChatGptStatus.Text = chat.SignedIn
             ? $"Connected as {(chat.Email.Length > 0 ? chat.Email : "your ChatGPT account")}"
-            : "Not connected. Sign in with ChatGPT in the RSP Supply extension (gear icon, Settings).";
+            : "Not connected.";
+        ShowConnection(chat.SignedIn, ChatGptHeading, ChatGptStatus, ChatGptConnectButton);
         _loadingModels = true;
         ModelPicker.ItemsSource = chat.Models;
         ModelPicker.SelectedItem = chat.Model;
@@ -70,28 +75,30 @@ public partial class SettingsWindow : Window
         if (model != ChatGptAccount.Instance.Model) ChatGptAccount.Instance.Model = model;
     }
 
-    private void ZoomSignIn_Click(object sender, RoutedEventArgs e)
+    private void ConnectInExtension_Click(object sender, RoutedEventArgs e)
     {
-        try
-        {
-            Process.Start(new ProcessStartInfo("https://app.zoom.us/wc/home") { UseShellExecute = true });
-        }
-        catch (Exception error) when (error is Win32Exception or InvalidOperationException)
-        {
-            ZoomSignInHint.Text = "Open app.zoom.us in the browser with the RSP Supply extension to sign in.";
-        }
+        if (!AppSettings.OpenExtensionAccounts(zoom: sender == ZoomConnectButton))
+            MessageBox.Show(this, "Open the RSP Supply browser extension and choose Settings to connect.",
+                "Connect account", MessageBoxButton.OK, MessageBoxImage.Information);
     }
 
     private void ShowZoomProfile()
     {
         string? profile = AppSettings.ZoomProfileName;
-        ZoomNameStatus.Text = profile switch
-        {
-            { Length: > 0 } => $"Connected as {profile}",
-            "" => "Zoom is connected. Your display name is still unavailable.",
-            _ when AppSettings.LastZoomCallName is { Length: > 0 } last => $"Last linked Zoom call: {last}",
-            _ => "Your name will appear after the extension shares your Zoom profile or starts a linked call.",
-        };
+        string name = profile ?? AppSettings.LastZoomCallName;
+        bool hasZoomIdentity = profile != null || name.Length > 0;
+        ZoomNameStatus.Text = name.Length > 0 ? name : hasZoomIdentity
+            ? "Display name unavailable."
+            : "Not connected.";
+        ShowConnection(profile != null, ZoomHeading, ZoomNameStatus, ZoomConnectButton);
+        ZoomNameFallbackPanel.Visibility = hasZoomIdentity ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private void ShowConnection(bool connected, TextBlock heading, TextBlock status, Button connect)
+    {
+        heading.Foreground = (Brush)FindResource(connected ? "ConnectedAccount" : "Text");
+        status.Foreground = (Brush)FindResource(connected ? "ConnectedAccount" : "Muted");
+        connect.Visibility = connected ? Visibility.Collapsed : Visibility.Visible;
     }
 
     private sealed record MicChoice(string Id, string Label)
@@ -195,93 +202,15 @@ public partial class SettingsWindow : Window
 
     private bool _loadingMics;
 
-    private void FileNameBox_TextChanged(object sender, TextChangedEventArgs e) =>
-        FileNameHint.Visibility = FileNameBox.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
-
     private void Save_Click(object sender, RoutedEventArgs e)
     {
-        if (!ApplyFolder()) return;
-
-        AppSettings.FileName = FileNameBox.Text.Trim();
-        AppSettings.ZoomNameFallback = ZoomNameBox.Text.Trim();
+        if (ZoomNameFallbackPanel.Visibility == Visibility.Visible)
+            AppSettings.ZoomNameFallback = ZoomNameBox.Text.Trim();
         AppSettings.SpeechLanguage = SpeechLanguagePicker.SelectedValue as string ?? AppSettings.DefaultSpeechLanguage;
         AppSettings.SaveAudio = SaveAudioBox.IsChecked == true;
+        if (DiarizePcAudioBox.IsEnabled) AppSettings.DiarizePcAudio = DiarizePcAudioBox.IsChecked == true;
         AppSettings.MicDeviceId = (MicPicker.SelectedItem as MicChoice)?.Id ?? "";
         DialogResult = true;
-    }
-
-    // ------------------------------------------------------------------ transcripts folder
-
-    private string _folder = AppSettings.CustomOutputFolder;   // "" = the default folder
-    private bool _recording;
-
-    /// <summary>Set by the main window: the folder can't change while a transcript is being written.</summary>
-    public bool Recording
-    {
-        get => _recording;
-        set { _recording = value; ShowFolder(); }
-    }
-
-    private string ChosenFolder => _folder.Length > 0 ? _folder : AppSettings.DefaultOutputFolder;
-
-    private void ShowFolder()
-    {
-        FolderBox.Text = ChosenFolder;
-        FolderBox.ToolTip = ChosenFolder;
-        DefaultFolderLink.Visibility = _folder.Length > 0 && !_recording ? Visibility.Visible : Visibility.Collapsed;
-        ChangeFolderButton.IsEnabled = !_recording;
-        ChangeFolderButton.ToolTip = _recording ? "Stop the transcript in progress first" : "Choose where transcripts are saved";
-    }
-
-    private void ChangeFolder_Click(object sender, RoutedEventArgs e)
-    {
-        var dlg = new Microsoft.Win32.OpenFolderDialog
-        {
-            Title = "Choose where transcripts are saved",
-            InitialDirectory = Directory.Exists(ChosenFolder) ? ChosenFolder : Environment.GetFolderPath(Environment.SpecialFolder.MyMusic),
-        };
-        if (dlg.ShowDialog(this) != true) return;
-        string picked = dlg.FolderName;
-        _folder = string.Equals(picked.TrimEnd('\\'), AppSettings.DefaultOutputFolder, StringComparison.OrdinalIgnoreCase) ? "" : picked;
-        ShowFolder();
-    }
-
-    private void DefaultFolder_Click(object sender, RoutedEventArgs e)
-    {
-        _folder = "";
-        ShowFolder();
-    }
-
-    /// <summary>Saves a changed folder, offering to move the existing transcripts. False: Save was cancelled.</summary>
-    private bool ApplyFolder()
-    {
-        string from = AppSettings.OutputFolder, to = ChosenFolder;
-        if (_recording || string.Equals(Path.GetFullPath(from).TrimEnd('\\'), Path.GetFullPath(to).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
-            return true;
-        try { Directory.CreateDirectory(to); }
-        catch (Exception ex)
-        {
-            MessageBox.Show(this, "That folder can't be used: " + ex.Message, "Transcripts folder", MessageBoxButton.OK, MessageBoxImage.Warning);
-            return false;
-        }
-        int count = AppSettings.CountTranscripts(from);
-        if (count > 0)
-        {
-            var answer = MessageBox.Show(this,
-                $"Move your {count} existing transcript{(count == 1 ? "" : "s")} (and any audio) to the new folder?\n\n" +
-                $"From: {from}\nTo: {to}\n\nNo: they stay where they are and won't show in the history.",
-                "Transcripts folder", MessageBoxButton.YesNoCancel, MessageBoxImage.Question);
-            if (answer == MessageBoxResult.Cancel) return false;
-            if (answer == MessageBoxResult.Yes)
-            {
-                var (_, skipped) = AppSettings.MoveTranscripts(from, to);
-                if (skipped > 0)
-                    MessageBox.Show(this, $"{skipped} file{(skipped == 1 ? "" : "s")} couldn't be moved (same name already there, or in use) and stayed in the old folder.",
-                                    "Transcripts folder", MessageBoxButton.OK, MessageBoxImage.Information);
-            }
-        }
-        AppSettings.CustomOutputFolder = _folder;
-        return true;
     }
 
     private void Quit_Click(object sender, RoutedEventArgs e)

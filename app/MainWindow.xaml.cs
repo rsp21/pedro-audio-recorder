@@ -43,9 +43,12 @@ public partial class MainWindow : Window
     // Incremental rendering state for the current session.
     private int _rendered;
     private double _lastRenderedStart;
-    private TextBlock? _lastPara;
+    private Paragraph? _lastPara;
     private string? _lastParaSource;
-    private readonly List<(TextBlock host, Inline inline, BlockUIContainer? ownBlock)> _partials = new();
+    private int _lastPcSpeaker;
+    private int _lastFinalParagraphLength;
+    private int _renderedDiarizationRevision;
+    private readonly List<(Paragraph host, Inline inline, Paragraph? ownBlock)> _partials = new();
 
     // In-app playback of the selected recording.
     private readonly MediaPlayer _player = new();
@@ -65,6 +68,11 @@ public partial class MainWindow : Window
     private static readonly Brush GreySoftBrush = Frozen("#F3F4F6");
     private static readonly Brush MicSoftBrush = Frozen("#EFF4FF");
     private static readonly Brush PcSoftBrush = Frozen("#F3EEFF");
+    private static readonly Brush[] PcSpeakerBrushes =
+    [
+        Frozen("#EEE5FC"), Frozen("#DCF3E3"), Frozen("#FFE9D7"), Frozen("#FBE4EE"),
+        Frozen("#FBF0CA"), Frozen("#D9F0ED"), Frozen("#EFE4F0"), Frozen("#E9EFCF"),
+    ];
 
     public MainWindow()
     {
@@ -90,8 +98,6 @@ public partial class MainWindow : Window
         {
             // A maximised borderless window overhangs the screen by the resize border.
             Root.Margin = WindowState == WindowState.Maximized ? new Thickness(7) : new Thickness(0);
-            MaxButton.Content = WindowState == WindowState.Maximized ? "" : "";
-            MaxButton.ToolTip = WindowState == WindowState.Maximized ? "Restore" : "Maximise";
         };
         PreviewKeyDown += OnPreviewKeyDown;
         SizeChanged += OnSizeChanged;
@@ -277,24 +283,26 @@ public partial class MainWindow : Window
     // ================================================================== calls
     // The RSP Supply browser extension reports Zoom phone calls (launcher\Program.cs, actions
     // "call-start" / "call-end"): outbound as soon as the agent dials, inbound when answered.
-    // A call start shows the window and listens into a new, blank transcript; the call's end stops
-    // listening and saves it. The window stays open after the call.
+    // A call can start an idle recorder. An existing recording keeps its ownership and audio.
 
-    public async void CallStarted()
+    public void CallStarted()
     {
-        // The extension's "Show RSP Supply Transcriber when a call starts"; off = listen in the background.
+        if (_stopping || _recorder.State != Recorder.RecState.Idle)
+        {
+            if (!_stopping && OwnsCurrentCallTranscript) _callsOnRecording++;
+            Log("call started: keeping the current recording");
+            return;
+        }
         if (AppSettings.ShowOnCall)
         {
             ShowFront();
             BringAboveOtherWindows();
         }
-        // The previous call's end was missed, or a transcript is running: save it first.
-        if (_recorder.State != Recorder.RecState.Idle) await StopTranscriptAsync();
-        await WaitUntilIdleAsync();
-        if (_recorder.State == Recorder.RecState.Idle) StartTranscript();
+        StartTranscript();
         _callStem = _recorder.State != Recorder.RecState.Idle && _recorder.Output is { } output ? Path.ChangeExtension(output, null) : null;
         if (_callStem != null)
         {
+            _callsOnRecording = 1;
             _recentCalls.Add((_callStem, DateTime.UtcNow));
             if (_recentCalls.Count > 10) _recentCalls.RemoveAt(0);
         }
@@ -318,6 +326,9 @@ public partial class MainWindow : Window
     // The transcript of the latest call: agent and customer names apply to it, also after the call ends
     // (an outbound call's number arrives when it ends).
     private string? _callStem;
+    private int _callsOnRecording;
+    private bool OwnsCurrentCallTranscript => _callStem != null && _recorder.State != Recorder.RecState.Idle &&
+        string.Equals(Path.ChangeExtension(_recorder.Output, null), _callStem, StringComparison.OrdinalIgnoreCase);
     // Call transcripts of this run with their start time. Names carry their call's start (Zoom ringing /
     // answer time) and go to the transcript that started closest to it: an outbound call's names arrive
     // when it ends, possibly after the next call already started; an inbound call's can arrive just
@@ -369,31 +380,16 @@ public partial class MainWindow : Window
 
     public async void CallEnded()
     {
-        await WaitUntilIdleOrRecordingAsync();
-        if (_recorder.State == Recorder.RecState.Idle) { Log("call ended: nothing was listening"); return; }
+        if (_stopping || !OwnsCurrentCallTranscript || _callsOnRecording == 0) return;
+        if (--_callsOnRecording > 0) return;
         await StopTranscriptAsync();
-        await WaitUntilIdleAsync();
-        Log(_recorder.State == Recorder.RecState.Idle ? "call ended: stopped listening" : "call ended: COULD NOT stop listening");
     }
 
-    // A stop in progress (Saving…) has to finish before the next transcript can start.
-    private async Task WaitUntilIdleAsync()
-    {
-        for (int i = 0; i < 50 && _recorder.State != Recorder.RecState.Idle; i++) await Task.Delay(200);
-    }
-
-    private async Task WaitUntilIdleOrRecordingAsync()
-    {
-        for (int i = 0; i < 50 && _stopping; i++) await Task.Delay(200);
-    }
-
-    private void Min_Click(object sender, RoutedEventArgs e) { PauseAudio(); Hide(); }
     private void Close_Click(object sender, RoutedEventArgs e) { PauseAudio(); Hide(); }
-    private void Max_Click(object sender, RoutedEventArgs e) =>
-        WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
 
     private void OnPreviewKeyDown(object sender, KeyEventArgs e)
     {
+        if (HandleTranscriptFindKey(e)) return;
         bool typing = Keyboard.FocusedElement is TextBoxBase && Keyboard.FocusedElement != Doc;
         if (e.Key == Key.Escape)
         {
@@ -481,7 +477,7 @@ public partial class MainWindow : Window
 
     private void StartTranscript()
     {
-        var error = _recorder.Start(AppSettings.FileName, AppSettings.SaveAudio);
+        var error = _recorder.Start(AppSettings.SaveAudio);
         if (error != null) { SetMessage(error); return; }
         _notesRequest?.Cancel();
         _notesRequest = null;
@@ -499,24 +495,23 @@ public partial class MainWindow : Window
     private readonly HashSet<string> _finishing = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>The history keeps this many transcripts; older ones go to the Recycle Bin.</summary>
-    private const int MaxHistory = 20;
+    private static readonly TimeSpan TranscriptRetention = TimeSpan.FromDays(30);
 
     /// <summary>
-    /// Keeps the newest <see cref="MaxHistory"/> transcripts. Older ones (with any audio) are
-    /// moved to the Recycle Bin. A transcript still being written is never touched.
+    /// Recycles recordings outside the rolling retention window after they finish.
     /// </summary>
     private void TrimHistory()
     {
-        if (_sessions.Count <= MaxHistory) return;
-        var old = _sessions.OrderByDescending(s => s.Started).Skip(MaxHistory)
-                           .Where(s => !s.IsLive && !_finishing.Contains(s.Stem)).ToList();
+        var cutoff = DateTime.UtcNow - TranscriptRetention;
+        var old = _sessions.Where(s => s.Started.ToUniversalTime() < cutoff &&
+            !s.IsLive && !_finishing.Contains(s.Stem)).ToList();
         if (old.Count == 0) return;
         if (_loadedAudio != null && old.Any(s => string.Equals(s.WavPath, _loadedAudio, StringComparison.OrdinalIgnoreCase))) CloseAudio();
         var files = old.SelectMany(s => s.Files).ToList();
         if (files.Count > 0) Native.MoveToRecycleBin(files);
         foreach (var s in old.Where(s => !File.Exists(s.JsonlPath)))
         {
-            Log($"history limit ({MaxHistory}): recycled {Path.GetFileName(s.Stem)}");
+            Log($"30-day history retention: recycled {Path.GetFileName(s.Stem)}");
             _byPath.Remove(s.JsonlPath);
             _sessions.Remove(s);
             if (s == _current) Select(null);
@@ -555,6 +550,8 @@ public partial class MainWindow : Window
     private async Task StopTranscriptAsync(bool limitReached = false)
     {
         if (_recorder.State == Recorder.RecState.Idle || _stopping) return;
+        _callStem = null;
+        _callsOnRecording = 0;
         _stopping = true;
         MainButton.IsEnabled = false;
         SetMessage("Saving…");
@@ -571,17 +568,10 @@ public partial class MainWindow : Window
 
     private void Gear_Click(object sender, RoutedEventArgs e)
     {
-        CloseAudio();   // releases the open recording, so a folder change can move it
-        var dlg = new SettingsWindow { Owner = this, Recording = _recorder.State != Recorder.RecState.Idle };
+        var dlg = new SettingsWindow { Owner = this };
         bool? ok = dlg.ShowDialog();
         if (dlg.QuitRequested) QuitApp();
-        else
-        {
-            if (ok == true) UpdateRecorderUi();
-            Rescan();       // the history follows the transcripts folder
-            UpdateHeader(); // reopens the player for the selected recording
-            if (_current != null && !File.Exists(_current.JsonlPath)) Select(null);
-        }
+        else if (ok == true) UpdateRecorderUi();
     }
 
     private void SetMessage(string text)
@@ -654,6 +644,8 @@ public partial class MainWindow : Window
             bool changed = _current.Refresh();
             if (changed && IsVisible) Render(full: false);
         }
+        if (_current?.Done == true && _current.RefreshDiarization())
+            Render(full: true, preserveScroll: true);
         DiscardSilentTranscripts();
         TrimHistory();
 
@@ -667,7 +659,7 @@ public partial class MainWindow : Window
 
     private void FastTick()
     {
-        if (_current == null || !IsVisible) return;
+        if (_current == null || !IsVisible || Doc.IsMouseCaptureWithin) return;
         if (_current.Done && !_current.IsLive && _partials.Count == 0) return;
         if (_current.Refresh())
         {
@@ -723,12 +715,16 @@ public partial class MainWindow : Window
         {
             Doc.Document.Blocks.Clear();
             ResetRenderState();
+            CloseTranscriptFind();
             return;
         }
 
         // Lines from the two sources are committed independently, so one can arrive
         // that belongs before text already shown: then redraw in time order.
         var pending = s.Segments.Skip(_rendered).OrderBy(g => g.Start).ToList();
+        if (_highlightedPartials) full = true;
+        if (s.DiarizationRevision != _renderedDiarizationRevision) full = true;
+        _renderedDiarizationRevision = s.DiarizationRevision;
         if (!full && pending.Count > 0 && pending[0].Start < _lastRenderedStart) full = true;
         // A Clear dropped lines already shown.
         if (!full && s.Segments.Count < _rendered) full = true;
@@ -779,6 +775,7 @@ public partial class MainWindow : Window
         if (atBottom) Doc.ScrollToEnd();
         else if (full && !preserveScroll && _query.Length > 0) { Doc.ScrollToHome(); ScrollToFirstHit(); }
         else if (full) Doc.ScrollToVerticalOffset(offset);
+        RefreshTranscriptFind();
         UpdateJumpLive();
     }
 
@@ -798,6 +795,9 @@ public partial class MainWindow : Window
         _lastParaIsPartial = false;
         _lastFinalPara = null;
         _lastFinalSource = null;
+        _lastPcSpeaker = 0;
+        _lastFinalParagraphLength = 0;
+        _highlightedPartials = false;
         _partials.Clear();
         _hasBubbles = false;
     }
@@ -809,8 +809,9 @@ public partial class MainWindow : Window
         double page = Math.Max(240, Doc.ActualWidth - Doc.Padding.Left - Doc.Padding.Right - 14);
         Doc.Document.PageWidth = page;
         double maxBubble = Math.Round(page * 0.78);
-        foreach (var block in Doc.Document.Blocks.OfType<BlockUIContainer>())
-            if (block.Child is Border b) b.MaxWidth = maxBubble;
+        foreach (var paragraph in Doc.Document.Blocks.OfType<Paragraph>())
+            if (paragraph.Background != null)
+                paragraph.Margin = TranscriptParagraphMargin(paragraph.TextAlignment, page - maxBubble);
     }
 
     private void EnsureDoc()
@@ -820,12 +821,22 @@ public partial class MainWindow : Window
         _hasBubbles = true;
     }
 
-    private (BlockUIContainer container, TextBlock text) NewRow(string? source, double? seekTo = null)
+    private static Thickness TranscriptParagraphMargin(TextAlignment alignment, double inset) =>
+        alignment == TextAlignment.Right ? new Thickness(inset, 0, 0, 6) : new Thickness(0, 0, inset, 6);
+
+    private Paragraph NewRow(string? source, double? seekTo = null, int speaker = 0)
     {
-        var tb = new TextBlock
+        var paragraph = new Paragraph
         {
-            TextWrapping = TextWrapping.Wrap,
             TextAlignment = source == Sources.Mic ? TextAlignment.Right : TextAlignment.Left,
+            Background = source switch
+            {
+                Sources.Pc when speaker > 0 => PcSpeakerBrushes[(speaker - 1) % PcSpeakerBrushes.Length],
+                Sources.Pc => PcSoftBrush,
+                Sources.Mic => MicSoftBrush,
+                _ => GreySoftBrush,
+            },
+            Padding = new Thickness(12, 7, 12, 8),
         };
         if (seekTo is double start && _loadedAudio != null)
         {
@@ -841,58 +852,52 @@ public partial class MainWindow : Window
             };
             System.Windows.Automation.AutomationProperties.SetName(play, "Play from here");
             play.Click += (_, _) => PlayFrom(start);
-            tb.Inlines.Add(new InlineUIContainer(play) { BaselineAlignment = BaselineAlignment.Center });
+            paragraph.Inlines.Add(new InlineUIContainer(play) { BaselineAlignment = BaselineAlignment.Center });
         }
 
-        var border = new Border
-        {
-            Background = source switch
-            {
-                Sources.Pc => PcSoftBrush,
-                Sources.Mic => MicSoftBrush,
-                _ => GreySoftBrush,
-            },
-            CornerRadius = new CornerRadius(10),
-            Padding = new Thickness(12, 7, 12, 8),
-            HorizontalAlignment = source == Sources.Mic ? HorizontalAlignment.Right : HorizontalAlignment.Left,
-            Child = tb,
-        };
         double page = Math.Max(240, Doc.ActualWidth - Doc.Padding.Left - Doc.Padding.Right - 14);
-        border.MaxWidth = Math.Round(page * 0.78);
-
-        var container = new BlockUIContainer(border) { Margin = new Thickness(0, 0, 0, 6) };
+        paragraph.Margin = TranscriptParagraphMargin(paragraph.TextAlignment, page - Math.Round(page * 0.78));
         EnsureDoc();
-        Doc.Document.Blocks.Add(container);
-        return (container, tb);
+        Doc.Document.Blocks.Add(paragraph);
+        return paragraph;
     }
 
     private void AddSegment(Segment seg)
     {
-        // Consecutive lines from the same source stay in one block, however long the pause;
-        // a new block starts only when the other source speaks.
-        if (_lastPara != null && seg.Source == _lastParaSource && !_lastParaIsPartial)
+        const int MaxGroupedCharacters = 360;
+        int speaker = _current?.PcSpeaker(seg) ?? 0;
+        if (_lastPara != null && seg.Source == _lastParaSource && speaker == _lastPcSpeaker && !_lastParaIsPartial &&
+            _lastFinalParagraphLength + seg.Text.Length <= MaxGroupedCharacters)
         {
             AddText(_lastPara, " " + seg.Text);
+            _lastFinalParagraphLength += seg.Text.Length + 1;
             return;
         }
-        var (_, p) = NewRow(seg.Source, seg.Start);
+        var p = NewRow(seg.Source, seg.Start, speaker);
+        if (speaker > 0)
+        {
+            p.Inlines.Add(new Run(Session.PcSpeakerLabel(speaker)) { FontWeight = FontWeights.SemiBold, FontSize = 12 });
+            p.Inlines.Add(new LineBreak());
+        }
         AddText(p, seg.Text);
         _lastPara = p;
         _lastParaSource = seg.Source;
         _lastParaIsPartial = false;
         _lastFinalPara = p;
         _lastFinalSource = seg.Source;
+        _lastPcSpeaker = speaker;
+        _lastFinalParagraphLength = seg.Text.Length;
     }
 
     // The last block of final lines; pending rows come and go on every refresh.
-    private TextBlock? _lastFinalPara;
+    private Paragraph? _lastFinalPara;
     private string? _lastFinalSource;
 
     // The last block is another speaker's pending line placed in time order: the next final line
     // starts a new block even if it is the same speaker as the block before.
     private bool _lastParaIsPartial;
 
-    private void AddText(TextBlock p, string text) => AddTranscriptInlines(p.Inlines, text);
+    private void AddText(Paragraph p, string text) => AddTranscriptInlines(p.Inlines, text);
 
     private void AddTranscriptInlines(InlineCollection inlines, string text)
     {
@@ -948,7 +953,7 @@ public partial class MainWindow : Window
     {
         if (text.Length == 0) return;
         var preview = new Span { Foreground = MutedBrush };
-        if (_lastPara != null && _lastParaSource == source)
+        if (_lastPara != null && _lastParaSource == source && (source != Sources.Pc || _lastPcSpeaker == 0))
         {
             AddTranscriptInlines(preview.Inlines, " " + text);
             _lastPara.Inlines.Add(preview);
@@ -956,10 +961,10 @@ public partial class MainWindow : Window
         }
         else
         {
-            var (block, p) = NewRow(source);
+            var p = NewRow(source);
             AddTranscriptInlines(preview.Inlines, text);
             p.Inlines.Add(preview);
-            _partials.Add((p, preview, block));
+            _partials.Add((p, preview, p));
             _lastPara = p;
             _lastParaSource = source;
             _lastParaIsPartial = true;
@@ -1031,10 +1036,7 @@ public partial class MainWindow : Window
 
     private void ScrollToFirstHit()
     {
-        var first = Doc.Document.Blocks.OfType<BlockUIContainer>()
-            .Select(b => (b.Child as Border)?.Child as TextBlock)
-            .Where(tb => tb != null)
-            .FirstOrDefault(tb => HasSearchHit(tb!.Inlines));
+        var first = Doc.Document.Blocks.OfType<Paragraph>().FirstOrDefault(p => HasSearchHit(p.Inlines));
         if (first != null) Dispatcher.BeginInvoke(() => first.BringIntoView(), DispatcherPriority.Loaded);
     }
 
@@ -1235,14 +1237,15 @@ public partial class MainWindow : Window
         if (s.CustomTitle != null) sb.AppendLine(s.DateTitle);
         sb.AppendLine();
         string? source = null;
+        int speaker = 0;
         double paraStart = -1;
         var para = new StringBuilder();
         void Flush()
         {
             if (para.Length == 0) return;
             sb.Append('[').Append(Session.FormatTime(paraStart)).Append("] ");
-            var label = s.LabelFor(source);
-            var detail = s.DetailFor(source);
+            var label = speaker > 0 ? Session.PcSpeakerLabel(speaker) : s.LabelFor(source);
+            var detail = speaker > 0 ? "" : s.DetailFor(source);
             if (detail.Length > 0 && detail != label) label = $"{label} ({detail})";
             if (label.Length > 0) sb.Append(label).Append(": ");
             sb.AppendLine(para.ToString().Trim());
@@ -1251,11 +1254,13 @@ public partial class MainWindow : Window
         }
         foreach (var seg in s.Segments.OrderBy(g => g.Start))
         {
-            if (para.Length == 0 || seg.Source != source)
+            int nextSpeaker = s.PcSpeaker(seg);
+            if (para.Length == 0 || seg.Source != source || nextSpeaker != speaker)
             {
                 Flush();
                 paraStart = seg.Start;
                 source = seg.Source;
+                speaker = nextSpeaker;
             }
             para.Append(seg.Text).Append(' ');
         }

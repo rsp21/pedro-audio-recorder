@@ -1,3 +1,5 @@
+using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Text.Json;
 using Microsoft.Win32;
@@ -14,11 +16,11 @@ internal static class AppSettings
 
     /// <summary>Keep an audio recording (.wav) with each transcript. Off: transcript only.</summary>
     public static bool SaveAudio { get => Get("SaveAudio", 0) != 0; set => Set("SaveAudio", value ? 1 : 0); }
+    public static bool DiarizePcAudio { get => Get("DiarizePcAudio", 0) != 0; set => Set("DiarizePcAudio", value ? 1 : 0); }
     /// <summary>History sidebar docked open in wide windows (Ctrl+B). Hidden by default: the transcript comes first.</summary>
     public static bool ShowHistory { get => Get("ShowHistory", 0) != 0; set => Set("ShowHistory", value ? 1 : 0); }
     public static bool OpenAfterSave { get => Get("OpenAfterSave", 1) != 0; set => Set("OpenAfterSave", value ? 1 : 0); }
     public static bool ShowTranscript { get => Get("ShowTranscript", 1) != 0; set => Set("ShowTranscript", value ? 1 : 0); }
-    public static string FileName { get; set; } = "";   // per session, like before
     public const string DefaultSpeechLanguage = "en-US";
 
     public static string SpeechLanguage
@@ -47,8 +49,7 @@ internal static class AppSettings
     }
 
     // ── Transcripts folder ─────────────────────────────────────────────────────────────
-    // Default: "RSP Supply Transcriber" in the signed-in user's own Music folder, so every
-    // Windows user gets theirs. Settings can point it anywhere (registry value OutputFolder).
+    // "RSP Supply Transcriber" in the signed-in user's Music folder.
     private const string FolderName = "RSP Supply Transcriber", OldFolderName = "Audio Recorder";
 
     private static string MusicFolder
@@ -62,26 +63,14 @@ internal static class AppSettings
 
     public static string DefaultOutputFolder => Path.Combine(MusicFolder, FolderName);
 
-    /// <summary>The folder chosen in Settings, or "" for the default.</summary>
-    public static string CustomOutputFolder
-    {
-        get
-        {
-            using var k = Registry.CurrentUser.OpenSubKey(Key);
-            return (k?.GetValue("OutputFolder") as string)?.Trim() ?? "";
-        }
-        set
-        {
-            using var k = Registry.CurrentUser.CreateSubKey(Key);
-            if (string.IsNullOrWhiteSpace(value)) k.DeleteValue("OutputFolder", false);
-            else k.SetValue("OutputFolder", value.Trim(), RegistryValueKind.String);
-        }
-    }
+    /// <summary>The folder picked by an older version, still scanned for existing transcripts.</summary>
+    public static string LegacyOutputFolder => GetString("OutputFolder")?.Trim() ?? "";
 
-    public static string OutputFolder =>
-        Environment.GetEnvironmentVariable("RSP_TRANSCRIPT_DIR") is { Length: > 0 } dir ? dir
-        : CustomOutputFolder is { Length: > 0 } custom ? custom
-        : DefaultOutputFolder;
+    private static string? OutputOverride =>
+        Environment.GetEnvironmentVariable("RSP_TRANSCRIPT_DIR") is { Length: > 0 } dir ? dir : null;
+
+    public static string OutputFolder => OutputOverride ?? DefaultOutputFolder;
+    public static string LegacyHistoryFolder => OutputOverride == null ? LegacyOutputFolder : "";
 
     /// <summary>
     /// The folder used to be Music\Audio Recorder. On start, with the default folder in use,
@@ -91,7 +80,7 @@ internal static class AppSettings
     {
         try
         {
-            if (Environment.GetEnvironmentVariable("RSP_TRANSCRIPT_DIR") is { Length: > 0 } || CustomOutputFolder.Length > 0) return;
+            if (OutputOverride != null || LegacyOutputFolder.Length > 0) return;
             string old = Path.Combine(MusicFolder, OldFolderName), now = DefaultOutputFolder;
             if (!Directory.Exists(old)) return;
             if (!Directory.Exists(now))
@@ -116,7 +105,9 @@ internal static class AppSettings
                 StringComparison.OrdinalIgnoreCase))
             return (0, 0);
         Directory.CreateDirectory(to);
-        foreach (var file in Directory.EnumerateFiles(from, "*.transcript.jsonl").Concat(Directory.EnumerateFiles(from, "*.wav")).ToList())
+        foreach (var file in Directory.EnumerateFiles(from, "*.transcript.jsonl")
+            .Concat(Directory.EnumerateFiles(from, "*.wav"))
+            .Concat(Directory.EnumerateFiles(from, "*.diarization.json")).ToList())
         {
             var target = Path.Combine(to, Path.GetFileName(file));
             if (File.Exists(target)) { skipped++; continue; }
@@ -125,13 +116,6 @@ internal static class AppSettings
             catch (UnauthorizedAccessException) { skipped++; }
         }
         return (moved, skipped);
-    }
-
-    /// <summary>Transcripts in a folder (for the "move them too?" question).</summary>
-    public static int CountTranscripts(string folder)
-    {
-        try { return Directory.Exists(folder) ? Directory.EnumerateFiles(folder, "*.transcript.jsonl").Count() : 0; }
-        catch { return 0; }
     }
 
     /// <summary>Always starts with Windows (no opt-out: calls need it running); every start points the entry at this exe.</summary>
@@ -159,11 +143,11 @@ internal static class AppSettings
         @"Software\Microsoft\Edge\NativeMessagingHosts",
         @"Software\Chromium\NativeMessagingHosts",
     };
-    private static readonly string[] BrowserUserDataDirs =
+    private static readonly (string Root, string Exe)[] Browsers =
     {
-        @"BraveSoftware\Brave-Browser\User Data",
-        @"Google\Chrome\User Data",
-        @"Microsoft\Edge\User Data",
+        (@"BraveSoftware\Brave-Browser", "brave.exe"),
+        (@"Google\Chrome", "chrome.exe"),
+        (@"Microsoft\Edge", "msedge.exe"),
     };
 
     /// <summary>Writes the host manifest and its registry entries. Safe to call repeatedly (also on a timer).</summary>
@@ -173,7 +157,7 @@ internal static class AppSettings
         {
             string launcher = Path.Combine(AppContext.BaseDirectory, LauncherExeName);
             if (!File.Exists(launcher)) return;
-            var origins = FindExtensionIds().Select(id => $"chrome-extension://{id}/").Distinct().OrderBy(o => o).ToArray();
+            var origins = FindExtensionInstalls().Select(install => $"chrome-extension://{install.Id}/").Distinct().OrderBy(o => o).ToArray();
             if (origins.Length == 0) return;   // nothing to allow yet; checked again later
 
             string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RSP-Audio-Recorder");
@@ -198,13 +182,39 @@ internal static class AppSettings
         catch { /* On Call can still be opened from the Start menu or the hotkey */ }
     }
 
-    /// <summary>IDs of installed extensions named "RSP Supply" in every Brave, Chrome and Edge profile.</summary>
-    private static IEnumerable<string> FindExtensionIds()
+    public static bool OpenExtensionAccounts(bool zoom)
+    {
+        string anchor = zoom ? "zoomRow" : "chatgptRow";
+        foreach (var install in FindExtensionInstalls())
+        {
+            var start = new ProcessStartInfo { UseShellExecute = false };
+            foreach (var folder in new[] { Environment.SpecialFolder.LocalApplicationData,
+                Environment.SpecialFolder.ProgramFiles, Environment.SpecialFolder.ProgramFilesX86 })
+            {
+                string candidate = Path.Combine(Environment.GetFolderPath(folder), install.Root, "Application", install.Exe);
+                if (File.Exists(candidate)) { start.FileName = candidate; break; }
+            }
+            if (start.FileName.Length == 0) continue;
+            start.ArgumentList.Add($"--profile-directory={install.Profile}");
+            start.ArgumentList.Add($"chrome-extension://{install.Id}/src/settings/settings.html#{anchor}");
+            try
+            {
+                using var browser = Process.Start(start);
+                if (browser != null) return true;
+            }
+            catch (Win32Exception error) { Log($"Could not open browser extension settings: {error.Message}"); }
+        }
+        return false;
+    }
+
+    private static IEnumerable<(string Root, string Exe, string Profile, string Id)> FindExtensionInstalls()
     {
         string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        foreach (var userData in BrowserUserDataDirs.Select(d => Path.Combine(local, d)).Where(Directory.Exists))
+        foreach (var (root, exe) in Browsers)
         {
-            foreach (var profile in Directory.EnumerateDirectories(userData))
+            string userData = Path.Combine(local, root, "User Data");
+            if (!Directory.Exists(userData)) continue;
+            foreach (var profile in Directory.EnumerateDirectories(userData).OrderByDescending(Directory.GetLastWriteTimeUtc))
             {
                 foreach (var prefsName in new[] { "Secure Preferences", "Preferences" })
                 {
@@ -223,11 +233,12 @@ internal static class AppSettings
                             if (entry.Value.TryGetProperty("path", out var p)) path = p.GetString();
                             bool named = string.Equals(name, ExtensionName, StringComparison.Ordinal);
                             bool rspFolder = path != null && path.TrimEnd('\\', '/').EndsWith(@"\rsp-supply", StringComparison.OrdinalIgnoreCase);
-                            if (named || rspFolder) ids.Add(entry.Name);
+                            if ((named || rspFolder) && entry.Name.Length == 32 && entry.Name.All(c => c is >= 'a' and <= 'p'))
+                                ids.Add(entry.Name);
                         }
                     }
                     catch { continue; }
-                    foreach (var id in ids) yield return id;
+                    foreach (var id in ids) yield return (root, exe, Path.GetFileName(profile), id);
                 }
             }
         }
@@ -387,9 +398,8 @@ internal static class AppSettings
         get
         {
             string? profile = ZoomProfileName;
-            if (profile is { Length: > 0 }) return profile;
-            string fallback = ZoomNameFallback.Trim();
-            return fallback.Length > 0 ? fallback : profile == null ? LastZoomCallName : "";
+            string name = profile ?? LastZoomCallName;
+            return name.Length > 0 || profile != null ? name : ZoomNameFallback.Trim();
         }
     }
 

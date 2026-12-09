@@ -56,7 +56,7 @@ internal static class WindowsSpeechWorker
                 ? EventWaitHandle.OpenExisting(pauseName) : null;
             using var parent = options.TryGetValue("--parent-pid", out string? parentId)
                 ? Process.GetProcessById(int.Parse(parentId, System.Globalization.CultureInfo.InvariantCulture)) : null;
-            Record(wav, locale, output, stop, pause, parent);
+            Record(wav, locale, output, stop, pause, parent, options.GetValueOrDefault("--speaker-turns") == "1");
             return 0;
         }
         catch (Exception error)
@@ -74,14 +74,13 @@ internal static class WindowsSpeechWorker
     }
 
     private static void Record(string wav, string locale, TranscriptOutput output,
-        EventWaitHandle stop, EventWaitHandle? pause, Process? parent)
+        EventWaitHandle stop, EventWaitHandle? pause, Process? parent, bool shorterTurns)
     {
         using var backend = new WindowsSpeechBackend(locale);
         backend.Open();
         var results = new ConcurrentQueue<(string Source, bool Final, string Text, double Start, double End)>();
-        using var pc = new WindowsSpeechStream(backend, (final, text, start, end) => results.Enqueue(("pc", final, text, start, end)));
+        using var pc = new WindowsSpeechStream(backend, (final, text, start, end) => results.Enqueue(("pc", final, text, start, end)), shorterTurns);
         using var mic = new WindowsSpeechStream(backend, (final, text, start, end) => results.Enqueue(("mic", final, text, start, end)));
-        pc.Open();
         bool micFailed = false;
 
         void MicError(Exception error)
@@ -92,6 +91,7 @@ internal static class WindowsSpeechWorker
 
         try { mic.Open(); }
         catch (Exception error) { MicError(error); }
+        pc.Open();
 
         using var audio = new SourceAudio(Path.ChangeExtension(wav, ".sources.wav"));
         var waiting = Stopwatch.StartNew();
@@ -223,7 +223,7 @@ internal static class WindowsSpeechWorker
         }
     }
 
-    private sealed class SourceAudio(string path) : IDisposable
+    internal sealed class SourceAudio(string path) : IDisposable
     {
         private const int HeaderSize = 44;
         private const int FrameSize = 4;
@@ -234,9 +234,26 @@ internal static class WindowsSpeechWorker
         private long _frames;
         private int _bytesPerChannel;
         public bool IsOpen => _file != null;
+        public long AvailableFrames => (_file != null || TryOpen()) ? (_file!.Length - HeaderSize) / FrameSize : 0;
         public ReadOnlySpan<byte> Pc => _pc.AsSpan(0, _bytesPerChannel);
         public ReadOnlySpan<byte> Mic => _mic.AsSpan(0, _bytesPerChannel);
         public double Duration => _frames / (double)WindowsSpeechStream.SampleRate;
+
+        public float[] ReadPcWindow(long firstFrame, int count)
+        {
+            var samples = new float[count];
+            var file = _file!;
+            file.Position = HeaderSize + firstFrame * FrameSize;
+            int offset = 0;
+            while (offset < count)
+            {
+                int frames = Math.Min(_stereo.Length / FrameSize, count - offset);
+                file.ReadExactly(_stereo.AsSpan(0, frames * FrameSize));
+                for (int i = 0; i < frames; i++)
+                    samples[offset++] = BinaryPrimitives.ReadInt16LittleEndian(_stereo.AsSpan(i * FrameSize)) / 32768f;
+            }
+            return samples;
+        }
 
         public bool Read()
         {

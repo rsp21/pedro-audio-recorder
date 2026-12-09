@@ -37,6 +37,11 @@ public sealed class Session : INotifyPropertyChanged
     public string Stem { get; }
     public string WavPath => Stem + ".wav";
     public string LivePath => Stem + ".live.json";
+    internal string DiarizationPath => Stem + ".diarization.json";
+    private SpeakerTurn[] _pcTurns = [];
+    private static readonly DateTime MissingDiarizationStamp = DateTime.FromFileTimeUtc(0);
+    private DateTime _diarizationStamp = MissingDiarizationStamp;
+    internal int DiarizationRevision { get; private set; }
     public List<Segment> Segments { get; } = new();
     public DateTime Started { get; private set; }
     public bool Done { get; private set; }
@@ -159,6 +164,7 @@ public sealed class Session : INotifyPropertyChanged
 
         changed |= RefreshLive();
         changed |= RefreshSpeakers();
+        changed |= RefreshDiarization();
         if (changed) RaiseAll();
         return changed;
     }
@@ -246,8 +252,51 @@ public sealed class Session : INotifyPropertyChanged
     /// <summary>Every file that belongs to this recording.</summary>
     public IEnumerable<string> Files => new[]
     {
-        JsonlPath, WavPath, LivePath, Stem + ".sources.wav", Stem + ".live.json.tmp", SpeakersPath,
+        JsonlPath, WavPath, LivePath, Stem + ".sources.wav", Stem + ".live.json.tmp", SpeakersPath, DiarizationPath,
     }.Where(File.Exists);
+
+    internal bool RefreshDiarization()
+    {
+        try
+        {
+            DateTime stamp = File.GetLastWriteTimeUtc(DiarizationPath);
+            if (stamp == _diarizationStamp) return false;
+            using var file = new FileStream(DiarizationPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            _pcTurns = JsonSerializer.Deserialize<SpeakerTurn[]>(file) ?? [];
+            _diarizationStamp = stamp;
+            DiarizationRevision++;
+            return true;
+        }
+        catch (FileNotFoundException)
+        {
+            bool hadTurns = _pcTurns.Length > 0;
+            _pcTurns = [];
+            _diarizationStamp = MissingDiarizationStamp;
+            if (hadTurns) DiarizationRevision++;
+            return hadTurns;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException) { return false; }
+    }
+
+    internal int PcSpeaker(Segment segment)
+    {
+        if (segment.Source != Sources.Pc || _pcTurns.Length == 0 || segment.End <= segment.Start) return 0;
+
+        var overlapBySpeaker = new Dictionary<int, double>();
+        foreach (var turn in _pcTurns)
+        {
+            if (turn.Start >= segment.End) break;
+            double overlap = Math.Min(turn.End, segment.End) - Math.Max(turn.Start, segment.Start);
+            if (overlap > 0) overlapBySpeaker[turn.Speaker] = overlapBySpeaker.GetValueOrDefault(turn.Speaker) + overlap;
+        }
+        var top = overlapBySpeaker.OrderByDescending(pair => pair.Value).Take(2).ToArray();
+        // Leave unclear or overlapping utterances unlabeled.
+        if (top.Length == 0 || top[0].Value < Math.Min(0.35, (segment.End - segment.Start) * 0.45) ||
+            (top.Length == 2 && top[1].Value > top[0].Value * 0.6)) return 0;
+        return top[0].Key;
+    }
+
+    internal static string PcSpeakerLabel(int speaker) => $"Speaker {speaker}";
 
     // ---------------------------------------------------------------- speakers
     // A call transcript names its two sources: the agent (microphone) and the customer (PC audio).
@@ -398,11 +447,15 @@ public sealed class Session : INotifyPropertyChanged
 
 public static class TranscriptStore
 {
-    public static IEnumerable<string> Scan()
+    public static IEnumerable<string> Scan() =>
+        ScanFolder(AppSettings.OutputFolder)
+            .Concat(ScanFolder(AppSettings.LegacyHistoryFolder))
+            .Distinct(StringComparer.OrdinalIgnoreCase);
+
+    private static IEnumerable<string> ScanFolder(string folder)
     {
-        var folder = AppSettings.OutputFolder;
         if (!Directory.Exists(folder)) return Array.Empty<string>();
         try { return Directory.EnumerateFiles(Path.GetFullPath(folder), "*.transcript.jsonl").ToList(); }
-        catch (IOException) { return Array.Empty<string>(); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return Array.Empty<string>(); }
     }
 }

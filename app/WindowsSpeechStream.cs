@@ -3,7 +3,7 @@ using System.Runtime.InteropServices;
 namespace RSPAudioRecorder;
 
 internal sealed unsafe class WindowsSpeechStream(WindowsSpeechBackend backend,
-    Action<bool, string, double, double> onResult) : IDisposable
+    Action<bool, string, double, double> onResult, bool shorterTurns = false) : IDisposable
 {
     public const int SampleRate = 16000;
     private readonly ManualResetEventSlim _stopped = new();
@@ -15,6 +15,7 @@ internal sealed unsafe class WindowsSpeechStream(WindowsSpeechBackend backend,
     public void Open()
     {
         nint config = backend.GetConfig(out _sharedConfig);
+        if (shorterTurns) ConfigureForSpeakerTurns(config);
         nint handle = 0;
         ulong result = ((delegate* unmanaged<nint*, uint, byte, byte, ulong>)
             backend.Export("audio_stream_format_create_from_waveformat_pcm"))(&handle, SampleRate, 16, 1);
@@ -97,6 +98,22 @@ internal sealed unsafe class WindowsSpeechStream(WindowsSpeechBackend backend,
             Release("recognizer_result_handle_release", result);
             Release("recognizer_event_handle_release", evt);
         }
+    }
+
+    private void ConfigureForSpeakerTurns(nint config)
+    {
+        nint bag = ReadHandle("speech_config_get_property_bag", config);
+        try
+        {
+            var set = (delegate* unmanaged<nint, int, nint, byte*, ulong>)backend.Export("property_bag_set_string");
+            fixed (byte* pause = "400\0"u8, maxLength = "7000\0"u8, strategy = "Time\0"u8)
+            {
+                set(bag, 9002, 0, pause);
+                set(bag, 9003, 0, maxLength);
+                set(bag, 9004, 0, strategy);
+            }
+        }
+        finally { Release("property_bag_release", bag); }
     }
 
     private void ReadCancellation(nint evt)

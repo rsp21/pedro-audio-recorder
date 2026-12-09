@@ -250,7 +250,7 @@ try {
     & robocopy $candidate $Dest /E /R:3 /W:2 /NFL /NDL /NJH /NJS /NP | Out-Null
     if ($LASTEXITCODE -ge 8) { throw "Copying the app failed (robocopy $LASTEXITCODE)." }
 
-    New-Item -Path $RegKey -Force | Out-Null
+    if (-not (Test-Path -LiteralPath $RegKey)) { New-Item -Path $RegKey | Out-Null }
     Remove-ItemProperty -Path $RegKey -Name 'PythonPath', 'OfflineModelPath' -ErrorAction SilentlyContinue
     foreach ($oldWorker in 'live_transcriber.py', 'live_captions_worker.py') {
         $oldPath = Join-Path $Dest $oldWorker

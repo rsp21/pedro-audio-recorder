@@ -7,7 +7,7 @@
         Foreground="{StaticResource Text}" UseLayoutRounding="True"
         TextOptions.TextFormattingMode="Display">
   <WindowChrome.WindowChrome>
-    <WindowChrome CaptionHeight="48" ResizeBorderThickness="6" GlassFrameThickness="0,0,0,1"
+    <WindowChrome CaptionHeight="40" ResizeBorderThickness="6" GlassFrameThickness="0,0,0,1"
                   CornerRadius="0" UseAeroCaptionButtons="False"/>
   </WindowChrome.WindowChrome>
 
@@ -60,8 +60,8 @@
     <!-- Suggest action -->
     <Style x:Key="SuggestButtonStyle" TargetType="Button">
       <Setter Property="Cursor" Value="Hand"/>
-      <Setter Property="Width" Value="30"/>
-      <Setter Property="Height" Value="28"/>
+      <Setter Property="Width" Value="26"/>
+      <Setter Property="Height" Value="24"/>
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="Button">
@@ -102,7 +102,7 @@
 
   <Grid x:Name="Root">
     <Grid.RowDefinitions>
-      <RowDefinition Height="48"/>
+      <RowDefinition Height="40"/>
       <RowDefinition Height="*"/>
     </Grid.RowDefinitions>
 
@@ -113,7 +113,7 @@
           <Button x:Name="SidebarToggle" Style="{StaticResource ToolButton}" WindowChrome.IsHitTestVisibleInChrome="True"
                   Click="SidebarToggle_Click" ToolTip="Hide history (Ctrl+B)" Content="&#xE700;" Margin="0"/>
           <Button x:Name="InsightsToggle" Style="{StaticResource ToolButton}" WindowChrome.IsHitTestVisibleInChrome="True"
-                  Click="InsightsToggle_Click" ToolTip="Show live notes" Content="Notes" Width="54"
+                  Click="InsightsToggle_Click" ToolTip="Show live notes" Content="Notes" Width="46"
                   FontFamily="{StaticResource UiFont}" FontSize="12"
                   AutomationProperties.Name="Live notes" Visibility="Collapsed"/>
         </StackPanel>
@@ -136,10 +136,6 @@
           <Button x:Name="GearButton" Style="{StaticResource ToolButton}" WindowChrome.IsHitTestVisibleInChrome="True"
                   Click="Gear_Click" ToolTip="Settings" Content="&#xE713;" Margin="8,0,6,0" VerticalAlignment="Center"/>
           <Border Width="1" Height="18" Background="{StaticResource Line}" VerticalAlignment="Center" Margin="0,0,4,0"/>
-          <Button x:Name="MinButton" Style="{StaticResource CaptionButton}" WindowChrome.IsHitTestVisibleInChrome="True"
-                  Click="Min_Click" ToolTip="Hide (Ctrl+Shift+Space brings it back)" Content="&#xE921;"/>
-          <Button x:Name="MaxButton" Style="{StaticResource CaptionButton}" WindowChrome.IsHitTestVisibleInChrome="True"
-                  Click="Max_Click" ToolTip="Maximise" Content="&#xE922;"/>
           <Button x:Name="CloseButton" Style="{StaticResource CloseButton}" WindowChrome.IsHitTestVisibleInChrome="True"
                   Click="Close_Click" ToolTip="Close (keeps running in the background)" Content="&#xE8BB;"/>
         </StackPanel>
@@ -228,6 +224,7 @@
           <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
           </Grid.RowDefinitions>
           <Grid.ColumnDefinitions>
             <ColumnDefinition Width="*"/>
@@ -242,7 +239,7 @@
                        KeyDown="TitleEdit_KeyDown" LostKeyboardFocus="TitleEdit_LostKeyboardFocus"/>
             </Grid>
             <Button x:Name="RenameButton" Style="{StaticResource ToolButton}" Content="&#xE70F;" FontSize="12"
-                    Width="28" Height="28" Margin="6,0,0,0" VerticalAlignment="Center" Click="Rename_Click" ToolTip="Rename (F2)"/>
+                    Width="24" Height="24" Margin="6,0,0,0" VerticalAlignment="Center" Click="Rename_Click" ToolTip="Rename (F2)"/>
             <Border x:Name="StatusChip" Margin="10,0,0,0" Padding="8,2,9,3" CornerRadius="10" VerticalAlignment="Center"
                     Background="{StaticResource LiveSoft}" Visibility="Collapsed">
               <StackPanel Orientation="Horizontal">
@@ -261,13 +258,41 @@
 
           <TextBlock x:Name="SubtitleText" Grid.Row="1" Grid.ColumnSpan="2" Margin="0,1,0,10" FontSize="12"
                      Foreground="{StaticResource Muted}" TextTrimming="CharacterEllipsis"/>
+          <DockPanel x:Name="TranscriptFindBar" Grid.Row="2" Grid.ColumnSpan="2" Margin="0,6,0,4" Visibility="Collapsed">
+            <Button DockPanel.Dock="Right" Style="{StaticResource ToolButton}" Width="24" Height="24"
+                    Content="&#xE711;" Click="CloseTranscriptFind_Click" AutomationProperties.Name="Close find" ToolTip="Close (Esc)"/>
+            <Button x:Name="NextTranscriptHit" DockPanel.Dock="Right" Style="{StaticResource ToolButton}" Width="24" Height="24"
+                    Content="&#xE70D;" Click="NextTranscriptHit_Click" AutomationProperties.Name="Next match" ToolTip="Next match (Enter)"/>
+            <Button x:Name="PreviousTranscriptHit" DockPanel.Dock="Right" Style="{StaticResource ToolButton}" Width="24" Height="24"
+                    Content="&#xE70E;" Click="PreviousTranscriptHit_Click" AutomationProperties.Name="Previous match" ToolTip="Previous match (Shift+Enter)"/>
+            <TextBlock x:Name="TranscriptFindStatus" DockPanel.Dock="Right" Margin="8,0" VerticalAlignment="Center"
+                       Foreground="{StaticResource Muted}" FontSize="12" AutomationProperties.LiveSetting="Polite"/>
+            <Grid>
+              <TextBox x:Name="TranscriptFindBox" MinWidth="90" Padding="7,4" VerticalContentAlignment="Center"
+                       AutomationProperties.Name="Find in transcript" TextChanged="TranscriptFindBox_TextChanged"/>
+              <TextBlock Text="Find in transcript" Margin="8,0,0,0" VerticalAlignment="Center"
+                         Foreground="{StaticResource Faint}" IsHitTestVisible="False">
+                <TextBlock.Style>
+                  <Style TargetType="TextBlock">
+                    <Setter Property="Visibility" Value="Collapsed"/>
+                    <Style.Triggers>
+                      <DataTrigger Binding="{Binding Text, ElementName=TranscriptFindBox}" Value="">
+                        <Setter Property="Visibility" Value="Visible"/>
+                      </DataTrigger>
+                    </Style.Triggers>
+                  </Style>
+                </TextBlock.Style>
+              </TextBlock>
+            </Grid>
+          </DockPanel>
         </Grid>
         <Border Grid.Row="0" VerticalAlignment="Bottom" Height="1" Background="{StaticResource Line}" Margin="22,0,14,0"
                 Visibility="{Binding Visibility, ElementName=Header}"/>
 
         <RichTextBox x:Name="Doc" Grid.Row="1" IsReadOnly="True" IsDocumentEnabled="True" BorderThickness="0"
                      Background="White" Padding="16,12,12,20" VerticalScrollBarVisibility="Auto" Cursor="IBeam"
-                     SelectionBrush="{StaticResource Accent}" ScrollViewer.ScrollChanged="Doc_ScrollChanged">
+                     SelectionBrush="{StaticResource Accent}" IsInactiveSelectionHighlightEnabled="True"
+                     ScrollViewer.ScrollChanged="Doc_ScrollChanged">
           <FlowDocument PagePadding="0" FontFamily="Segoe UI" FontSize="14" LineHeight="20"
                         Foreground="{StaticResource TextBody}" TextAlignment="Left"/>
         </RichTextBox>
@@ -315,9 +340,9 @@
               <TextBlock DockPanel.Dock="Left" Text="Suggestion" FontWeight="SemiBold" Margin="6,0,0,0" VerticalAlignment="Center"/>
               <TextBlock x:Name="SuggestStatus" DockPanel.Dock="Left" FontSize="11.5" Foreground="{StaticResource Muted}"
                          Margin="8,0,0,0" VerticalAlignment="Center"/>
-              <Button DockPanel.Dock="Right" Style="{StaticResource ToolButton}" Width="26" Height="26" FontSize="9"
+              <Button DockPanel.Dock="Right" Style="{StaticResource ToolButton}" Width="24" Height="24" FontSize="9"
                       Content="&#xE711;" Click="SuggestClose_Click" ToolTip="Close"/>
-              <Button x:Name="SuggestAgainButton" DockPanel.Dock="Right" Style="{StaticResource ToolButton}" Width="26" Height="26"
+              <Button x:Name="SuggestAgainButton" DockPanel.Dock="Right" Style="{StaticResource ToolButton}" Width="24" Height="24"
                       FontSize="11" Content="&#xE72C;" Click="Suggest_Click" ToolTip="Suggest again"/>
             </DockPanel>
             <TextBox x:Name="SuggestText" IsReadOnly="True" BorderThickness="0" Background="Transparent" TextWrapping="Wrap"
@@ -353,7 +378,7 @@
         <DockPanel>
           <Border DockPanel.Dock="Top" BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Padding="16,10,8,10">
             <DockPanel>
-              <Button DockPanel.Dock="Right" Style="{StaticResource ToolButton}" Width="28" Height="26" FontSize="10"
+              <Button DockPanel.Dock="Right" Style="{StaticResource ToolButton}" Width="24" Height="24" FontSize="10"
                       Content="&#xE711;" Click="InsightsToggle_Click" ToolTip="Hide live notes"
                       AutomationProperties.Name="Hide live notes"/>
               <TextBlock Text="Live notes" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center"/>

@@ -9,7 +9,8 @@ namespace RSPAudioRecorder;
 internal static class Native
 {
     public const int WM_HOTKEY = 0x0312;
-    private const int GWL_EXSTYLE = -20;
+    private const int GWL_STYLE = -16, GWL_EXSTYLE = -20;
+    private const long WS_MINIMIZEBOX = 0x20000, WS_MAXIMIZEBOX = 0x10000;
     private const long WS_EX_TOOLWINDOW = 0x80, WS_EX_APPWINDOW = 0x40000;
     private const uint MOD_ALT = 1, MOD_CONTROL = 2, MOD_SHIFT = 4, MOD_NOREPEAT = 0x4000;
 
@@ -20,6 +21,7 @@ internal static class Native
     [DllImport("user32.dll")] private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
     [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] private static extern IntPtr GetWindowLongPtr(IntPtr h, int i);
     [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")] private static extern IntPtr SetWindowLongPtr(IntPtr h, int i, IntPtr v);
+    [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr h, IntPtr insertAfter, int x, int y, int width, int height, uint flags);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("dwmapi.dll")] private static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int value, int size);
@@ -37,6 +39,15 @@ internal static class Native
         var h = new WindowInteropHelper(w).EnsureHandle();
         int round = 2; // DWMWCP_ROUND
         DwmSetWindowAttribute(h, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, ref round, sizeof(int));
+    }
+
+    public static void RemoveMinimizeAndMaximize(Window w)
+    {
+        var h = new WindowInteropHelper(w).EnsureHandle();
+        long style = GetWindowLongPtr(h, GWL_STYLE).ToInt64();
+        SetWindowLongPtr(h, GWL_STYLE, new IntPtr(style & ~(WS_MINIMIZEBOX | WS_MAXIMIZEBOX)));
+        const uint noSize = 0x1, noMove = 0x2, noZOrder = 0x4, noActivate = 0x10, frameChanged = 0x20;
+        SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0, noSize | noMove | noZOrder | noActivate | frameChanged);
     }
 
     /// <summary>Title-bar colour as COLORREF (0x00BBGGRR).</summary>

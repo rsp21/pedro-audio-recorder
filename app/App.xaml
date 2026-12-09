@@ -32,8 +32,8 @@
     <Style x:Key="ToolButton" TargetType="Button">
       <Setter Property="Foreground" Value="{StaticResource Glyph}"/>
       <Setter Property="Background" Value="Transparent"/>
-      <Setter Property="Width" Value="32"/>
-      <Setter Property="Height" Value="32"/>
+      <Setter Property="Width" Value="26"/>
+      <Setter Property="Height" Value="26"/>
       <Setter Property="Cursor" Value="Hand"/>
       <Setter Property="Margin" Value="2,0,0,0"/>
       <Setter Property="FontFamily" Value="{StaticResource Icons}"/>
@@ -72,8 +72,8 @@
 
     <!-- Title-bar buttons (minimise / maximise / close) -->
     <Style x:Key="CaptionButton" TargetType="Button">
-      <Setter Property="Width" Value="32"/>
-      <Setter Property="Height" Value="32"/>
+      <Setter Property="Width" Value="26"/>
+      <Setter Property="Height" Value="26"/>
       <Setter Property="Margin" Value="2,0,0,0"/>
       <Setter Property="Foreground" Value="{StaticResource Glyph}"/>
       <Setter Property="FontFamily" Value="{StaticResource Icons}"/>
@@ -117,14 +117,14 @@
 
     <!-- Start / Stop: compact pill in the command bar -->
     <Style x:Key="StartButton" TargetType="Button">
-      <Setter Property="Height" Value="32"/>
-      <Setter Property="Padding" Value="12,0,14,0"/>
+      <Setter Property="Height" Value="27"/>
+      <Setter Property="Padding" Value="9,0,10,0"/>
       <Setter Property="Cursor" Value="Hand"/>
       <Setter Property="Focusable" Value="False"/>
       <Setter Property="Foreground" Value="White"/>
       <Setter Property="Background" Value="{StaticResource Accent}"/>
       <Setter Property="Tag" Value="{StaticResource AccentHover}"/>
-      <Setter Property="FontSize" Value="13"/>
+      <Setter Property="FontSize" Value="12"/>
       <Setter Property="FontWeight" Value="SemiBold"/>
       <Setter Property="Template">
         <Setter.Value>
@@ -150,8 +150,8 @@
 
     <!-- Round play / pause button in the player bar -->
     <Style x:Key="PlayerButton" TargetType="Button">
-      <Setter Property="Width" Value="32"/>
-      <Setter Property="Height" Value="32"/>
+      <Setter Property="Width" Value="27"/>
+      <Setter Property="Height" Value="27"/>
       <Setter Property="Cursor" Value="Hand"/>
       <Setter Property="Focusable" Value="False"/>
       <Setter Property="Foreground" Value="White"/>

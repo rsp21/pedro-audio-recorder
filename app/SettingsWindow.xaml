@@ -6,6 +6,7 @@
         Background="White" FontFamily="Segoe UI" FontSize="13" Foreground="{StaticResource Text}"
         UseLayoutRounding="True" TextOptions.TextFormattingMode="Display">
   <Window.Resources>
+    <SolidColorBrush x:Key="ConnectedAccount" Color="#397355"/>
     <!-- Rounded checkbox with an accent tick -->
     <Style TargetType="CheckBox">
       <Setter Property="Margin" Value="0,0,0,12"/>
@@ -204,9 +205,10 @@
       <Setter Property="Margin" Value="0,0,0,6"/>
     </Style>
     <Style x:Key="DialogButton" TargetType="Button">
-      <Setter Property="Height" Value="34"/>
-      <Setter Property="MinWidth" Value="84"/>
-      <Setter Property="Padding" Value="14,0"/>
+      <Setter Property="Height" Value="28"/>
+      <Setter Property="MinWidth" Value="64"/>
+      <Setter Property="Padding" Value="10,0"/>
+      <Setter Property="FontSize" Value="12"/>
       <Setter Property="Cursor" Value="Hand"/>
       <Setter Property="Foreground" Value="{StaticResource Text}"/>
       <Setter Property="Background" Value="#F4F6F9"/>
@@ -235,9 +237,9 @@
       </Setter>
     </Style>
     <Style x:Key="SmallButton" TargetType="Button" BasedOn="{StaticResource DialogButton}">
-      <Setter Property="Height" Value="28"/>
-      <Setter Property="MinWidth" Value="112"/>
-      <Setter Property="Padding" Value="10,0"/>
+      <Setter Property="Height" Value="24"/>
+      <Setter Property="MinWidth" Value="94"/>
+      <Setter Property="Padding" Value="7,0"/>
       <Setter Property="FontSize" Value="12"/>
     </Style>
     <Style x:Key="PrimaryButton" TargetType="Button" BasedOn="{StaticResource DialogButton}">
@@ -257,22 +259,24 @@
   <ScrollViewer x:Name="SettingsScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False">
   <StackPanel Margin="24,20,24,12">
     <!-- AI accounts: connected in the RSP Supply browser extension (gear, Settings); shown here -->
-    <TextBlock Text="ChatGPT" Style="{StaticResource Heading}"/>
+    <TextBlock x:Name="ChatGptHeading" Text="ChatGPT" Style="{StaticResource Heading}"/>
     <TextBlock x:Name="ChatGptStatus" TextWrapping="Wrap" Foreground="{StaticResource Muted}"/>
+    <Button x:Name="ChatGptConnectButton" Content="Connect ChatGPT" Style="{StaticResource DialogButton}"
+            HorizontalAlignment="Left" Margin="0,6,0,0" Click="ConnectInExtension_Click"/>
     <ComboBox x:Name="ModelPicker" Style="{StaticResource Picker}" Margin="0,8,0,0" Visibility="Collapsed"
               SelectionChanged="ModelPicker_SelectionChanged" ToolTip="ChatGPT model for Suggest and follow-up emails"/>
     <Border Height="1" Background="#E5E7EB" Margin="0,16"/>
 
-    <TextBlock Text="Zoom" Style="{StaticResource Heading}"/>
+    <TextBlock x:Name="ZoomHeading" Text="Zoom" Style="{StaticResource Heading}"/>
     <TextBlock x:Name="ZoomNameStatus" TextWrapping="Wrap" Foreground="{StaticResource Muted}"/>
-    <Button Content="Sign in to Zoom" Style="{StaticResource DialogButton}" HorizontalAlignment="Left"
-            Margin="0,8,0,0" Click="ZoomSignIn_Click"/>
-    <TextBlock x:Name="ZoomSignInHint" Style="{StaticResource Hint}"
-               Text="Use the browser with the RSP Supply extension."/>
-    <Label Target="{Binding ElementName=ZoomNameBox}" Padding="0" Margin="0,0,0,6" Foreground="{StaticResource Text}">
-      <TextBlock Text="Display name if Zoom name is unavailable" TextWrapping="Wrap"/>
-    </Label>
-    <TextBox x:Name="ZoomNameBox" Style="{StaticResource Field}" MaxLength="100"/>
+    <Button x:Name="ZoomConnectButton" Content="Connect Zoom" Style="{StaticResource DialogButton}"
+            HorizontalAlignment="Left" Margin="0,6,0,0" Click="ConnectInExtension_Click"/>
+    <StackPanel x:Name="ZoomNameFallbackPanel" Margin="0,10,0,0">
+      <Label Target="{Binding ElementName=ZoomNameBox}" Padding="0" Margin="0,0,0,6" Foreground="{StaticResource Text}">
+        <TextBlock Text="Display name if Zoom name is unavailable" TextWrapping="Wrap"/>
+      </Label>
+      <TextBox x:Name="ZoomNameBox" Style="{StaticResource Field}" MaxLength="100"/>
+    </StackPanel>
     <Border Height="1" Background="#E5E7EB" Margin="0,16"/>
 
     <TextBlock Text="Transcription language" Style="{StaticResource Heading}"/>
@@ -283,34 +287,14 @@
     </ComboBox>
     <Border Height="18"/>
 
-    <TextBlock Text="Recording name" Style="{StaticResource Heading}"/>
-    <Grid>
-      <TextBox x:Name="FileNameBox" Style="{StaticResource Field}" TextChanged="FileNameBox_TextChanged"/>
-      <!-- Starts just right of the caret so the blinking cursor never sits on top of it. -->
-      <TextBlock x:Name="FileNameHint" Text="Automatic (date and time)" Foreground="{StaticResource Faint}"
-                 Margin="15,0,0,0" VerticalAlignment="Center" IsHitTestVisible="False"/>
-    </Grid>
-    <Border Height="18"/>
-
-    <TextBlock Text="Transcripts folder" Style="{StaticResource Heading}"/>
-    <Grid>
-      <Grid.ColumnDefinitions>
-        <ColumnDefinition Width="*"/>
-        <ColumnDefinition Width="Auto"/>
-      </Grid.ColumnDefinitions>
-      <TextBox x:Name="FolderBox" Style="{StaticResource Field}" IsReadOnly="True" IsReadOnlyCaretVisible="False"
-               Foreground="{StaticResource Muted}" Focusable="False"/>
-      <Button x:Name="ChangeFolderButton" Grid.Column="1" Content="Change…" Style="{StaticResource DialogButton}"
-              Margin="8,0,0,0" Click="ChangeFolder_Click"/>
-    </Grid>
-    <TextBlock x:Name="DefaultFolderLink" Margin="0,6,0,0" FontSize="12" Visibility="Collapsed">
-      <Hyperlink Click="DefaultFolder_Click" Foreground="{StaticResource Accent}" TextDecorations="None">Use the default folder</Hyperlink>
-    </TextBlock>
-    <Border Height="18"/>
-
     <CheckBox x:Name="SaveAudioBox" Margin="0,0,0,4">
       <TextBlock Text="Save an audio recording (.wav) with each transcript" TextWrapping="Wrap"/>
     </CheckBox>
+    <CheckBox x:Name="DiarizePcAudioBox" Margin="0,8,0,2">
+      <TextBlock Text="PC diarization" TextWrapping="Wrap"/>
+    </CheckBox>
+    <TextBlock x:Name="DiarizationHint" Style="{StaticResource Hint}" Margin="28,4,0,0"
+               Text="Speaker labels and colors appear during recording as the analysis catches up."/>
     <Border Height="14"/>
     <TextBlock Text="Microphone" Style="{StaticResource Heading}"/>
     <ComboBox x:Name="MicPicker" Style="{StaticResource Picker}" Margin="0,0,0,10"
@@ -346,19 +330,20 @@
     <TextBlock x:Name="TestHint" Style="{StaticResource Hint}" Margin="0,2,0,0"
                Text=""/>
 
-    <Border Height="1" Background="#E5E7EB" Margin="0,16"/>
-    <TextBlock Text="About" Style="{StaticResource Heading}"/>
-    <TextBlock x:Name="AboutVersion" TextWrapping="Wrap" Foreground="{StaticResource Muted}"/>
   </StackPanel>
   </ScrollViewer>
 
-    <Border Grid.Row="1" BorderBrush="#E5E7EB" BorderThickness="0,1,0,0" Padding="24,12,24,14" Background="White">
-      <DockPanel LastChildFill="False">
-        <Button DockPanel.Dock="Left" Content="Quit" Style="{StaticResource DialogButton}" Click="Quit_Click"
-                ToolTip="Close RSP Supply Transcriber completely (the shortcut stops working)"/>
-        <Button DockPanel.Dock="Right" Content="Cancel" Style="{StaticResource DialogButton}" Margin="8,0,0,0" IsCancel="True"/>
-        <Button DockPanel.Dock="Right" Content="Save" Style="{StaticResource PrimaryButton}" IsDefault="True" Click="Save_Click"/>
-      </DockPanel>
+    <Border Grid.Row="1" BorderBrush="#E5E7EB" BorderThickness="0,1,0,0" Padding="24,12,24,10" Background="White">
+      <StackPanel>
+        <DockPanel LastChildFill="False">
+          <Button DockPanel.Dock="Left" Content="Quit" Style="{StaticResource DialogButton}" Click="Quit_Click"
+                  ToolTip="Close RSP Supply Transcriber completely (the shortcut stops working)"/>
+          <Button DockPanel.Dock="Right" Content="Cancel" Style="{StaticResource DialogButton}" Margin="8,0,0,0" IsCancel="True"/>
+          <Button DockPanel.Dock="Right" Content="Save" Style="{StaticResource PrimaryButton}" IsDefault="True" Click="Save_Click"/>
+        </DockPanel>
+        <TextBlock x:Name="VersionText" HorizontalAlignment="Center" Margin="0,7,0,0"
+                   Foreground="{StaticResource Muted}" FontSize="12"/>
+      </StackPanel>
     </Border>
   </Grid>
 </Window>
